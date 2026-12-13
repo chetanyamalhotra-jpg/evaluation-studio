@@ -117,6 +117,7 @@ def test_t2_sec_03_global_exception_handler_redacts_secrets_on_unhandled_500(
         monkeypatch.setattr(routes_byot, "validate_task_spec", _boom)
 
     with testclient_mod.TestClient(web_app, raise_server_exceptions=False) as tc:
+        tc.headers["X-Eval-Studio-Token"] = web_app.state.session_token
         resp = tc.post(
             "/api/byot/validate",
             json={
@@ -259,7 +260,7 @@ def test_t2_ssti_03_byot_save_and_run_reject_tier3_without_trust_remote_code(
         "/api/byot/save",
         json={"filename": "tier3.yaml", "yaml_text": t3_yaml},
     )
-    assert save.status_code in (400, 422)
+    assert save.status_code in (400, 403, 422)
     assert not (isolated_env.tasks_dir / "tier3.yaml").exists()
 
     t3_file = isolated_env.tasks_dir / "manual_t3.yaml"
@@ -273,7 +274,7 @@ def test_t2_ssti_03_byot_save_and_run_reject_tier3_without_trust_remote_code(
             "trust_remote_code": False,
         },
     )
-    assert run_resp.status_code in (400, 422)
+    assert run_resp.status_code in (400, 403, 422)
     detail = run_resp.json()["detail"].lower()
     assert "trust_remote_code" in detail or "trust-remote-code" in detail
 

@@ -471,6 +471,28 @@ def latex_exact_match(prediction: str, reference: str) -> float:
     return 1.0 if normalize_latex(prediction) == normalize_latex(reference) else 0.0
 
 
+def clinical_normalized_match(
+    prediction: str,
+    reference: str,
+    *,
+    allow_unitless_reference: bool = False,
+    boilerplate_suffixes: Sequence[str] = (),
+) -> float:
+    """Compare clinical values/text with unit-aware SI conversion and safety guards."""
+    from eval_studio.scoring.filters import clinical_quantities_match
+
+    return (
+        1.0
+        if clinical_quantities_match(
+            prediction,
+            reference,
+            allow_unitless_reference=allow_unitless_reference,
+            boilerplate_suffixes=boilerplate_suffixes,
+        )
+        else 0.0
+    )
+
+
 def register_builtin_metrics() -> None:
     """Register all built-in metric functions with the global PluginRegistry."""
     registry = get_registry("eval_studio.metrics")
@@ -487,6 +509,7 @@ def register_builtin_metrics() -> None:
         "weighted_perplexity": weighted_perplexity,
         "bypass": bypass,
         "exact_match": exact_match,
+        "clinical_normalized_match": clinical_normalized_match,
         "numeric_exact_match": numeric_exact_match,
         "whole_word_match": whole_word_match,
         "latex_exact_match": latex_exact_match,

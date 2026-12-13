@@ -17,6 +17,11 @@ from eval_studio.core.registry import get_registry
 from eval_studio.core.schema import Sample, TaskSpec, TrustTier
 from eval_studio.gateway.secrets import contains_secret, redact_object, redact_secrets
 from eval_studio.scoring.calibrate import cohens_kappa
+from eval_studio.tasks.importers import (
+    import_hf_dataset,
+    list_starter_templates,
+    materialize_starter_template,
+)
 from eval_studio.tasks.loader import TaskLoadError, load_samples
 from eval_studio.tasks.templates import (
     _FORBIDDEN_TEMPLATE_PATTERNS,
@@ -37,11 +42,21 @@ from eval_studio.web.schemas import (
     CalibrateRequest,
     CalibrateResponse,
     DatasetUploadResponse,
+    StartersListResponse,
+    StarterTemplateItem,
+    TaskImportRequest,
+    TaskImportResponse,
     TaskSource,
 )
-from eval_studio.web.server import AppState, get_studio_state
+from eval_studio.web.server import (
+    AppState,
+    assert_unsafe_plugins_allowed,
+    get_studio_state,
+    read_upload_limited,
+)
 
 router = APIRouter(prefix="/api/byot", tags=["byot"])
+tasks_router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 StateDep = Annotated[AppState, Depends(get_studio_state)]
 
@@ -452,7 +467,7 @@ async def upload_dataset(
             ),
         )
 
-    raw_bytes = await file.read()
+    raw_bytes = await read_upload_limited(file, state.config.max_upload_bytes)
     if not raw_bytes:
         raise HTTPException(status_code=422, detail="Uploaded dataset file is empty.")
 
@@ -620,6 +635,12 @@ def save_task(state: StateDep, body: ByotSaveRequest) -> ByotSaveResponse:
         raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from None
 
     if spec.trust_tier == TrustTier.TIER3_CODE_PLUGIN or spec.unsafe_code:
+        assert_unsafe_plugins_allowed(
+            state,
+            trust_remote_code=spec.unsafe_code,
+            trust_tier=spec.trust_tier.value,
+            yaml_text=body.yaml_text,
+        )
         raise HTTPException(
             status_code=422,
             detail="Saving Tier 3 / unsafe_code tasks via the Web Studio is not allowed.",
@@ -642,6 +663,7 @@ def save_task(state: StateDep, body: ByotSaveRequest) -> ByotSaveResponse:
 @router.post("/validate", response_model=ByotValidateResponse)
 def validate_task(state: StateDep, body: ByotValidateRequest) -> ByotValidateResponse:
     """Validate a BYOT YAML task and return live sandboxed sample #0 preview."""
+    assert_unsafe_plugins_allowed(state, yaml_text=body.yaml_text)
     cfg = state.config
     explicit_base: Path | None = None
     if body.base_dir is not None and body.base_dir.strip():
@@ -878,4 +900,77 @@ async def calibrate_judge(request: Request) -> CalibrateResponse:
         passed_threshold=passed,
         threshold=threshold,
         status=status,
+    )
+
+
+@tasks_router.get("/starters", response_model=StartersListResponse)
+def get_clinical_starters() -> StartersListResponse:
+    """List offline clinical starter task packs."""
+    starters = list_starter_templates()
+    return StartersListResponse(
+        starters=[
+            StarterTemplateItem(
+                id=s.id,
+                title=s.title,
+                description=s.description,
+                output_type=s.output_type,
+                metrics=list(s.metrics),
+                filters=list(s.filters),
+                num_samples=len(s.rows),
+            )
+            for s in starters
+        ]
+    )
+
+
+@tasks_router.post("/import", response_model=TaskImportResponse)
+def import_task_endpoint(
+    state: StateDep,
+    body: TaskImportRequest,
+) -> TaskImportResponse:
+    """Import a Hugging Face dataset (hf:<repo>) or materialize a clinical starter."""
+    src = body.source.strip()
+    try:
+        if src.startswith("starter:"):
+            starter_id = src[len("starter:") :].strip()
+            res = materialize_starter_template(
+                starter_id,
+                tasks_dir=state.config.tasks_dir,
+                filename=body.filename,
+            )
+        else:
+            res = import_hf_dataset(
+                src,
+                tasks_dir=state.config.tasks_dir,
+                config=body.config,
+                split=body.split,
+                limit=body.limit,
+                question_col=body.question_col,
+                target_col=body.target_col,
+                choices_col=body.choices_col,
+                task_name=body.task_name,
+                filename=body.filename,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from None
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=redact_secrets(f"Dataset import failed: {exc}"),
+        ) from None
+
+    return TaskImportResponse(
+        task_name=res.task_name,
+        path=_format_task_path(
+            res.task_path, state.config.workspace_dir, state.config.examples_dir
+        ),
+        dataset_path=_format_task_path(
+            res.dataset_path,
+            state.config.workspace_dir,
+            state.config.examples_dir,
+        ),
+        num_samples=res.num_samples,
+        source=res.source,
+        output_type=res.output_type,
+        metrics=res.metrics,
     )

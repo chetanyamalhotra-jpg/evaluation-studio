@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -10,7 +11,10 @@ from rich.console import Console
 from rich.markup import escape
 
 from eval_studio import __version__
+from eval_studio.cache.fingerprint import resolve_cache_dir
+from eval_studio.cache.run_state import RunStateStore
 from eval_studio.core.config import EvalRunConfig, RuntimeLimits, load_run_config
+from eval_studio.core.execution import FailedMode, load_resume_samples
 from eval_studio.core.registry import ENTRY_POINT_GROUPS, PluginLoadError, get_registry
 from eval_studio.core.runner import (
     build_judge_from_args,
@@ -26,6 +30,7 @@ from eval_studio.gateway.mock import MockGateway
 from eval_studio.gateway.secrets import SecretRole, redact_secrets
 from eval_studio.paper.compiler import compile_paper, write_compiled_pack
 from eval_studio.paper.extract import PaperExtractor
+from eval_studio.receipts.manifest import ReceiptManifest
 from eval_studio.receipts.verify import verify_receipt
 from eval_studio.scoring.calibrate import calibrate_judge_file
 from eval_studio.stats.noise_floor import measure_noise_floor
@@ -100,6 +105,63 @@ def cmd_run(
         int | None, typer.Option("--limit", help="Maximum number of samples to evaluate.")
     ] = None,
     batch_size: Annotated[int, typer.Option("--batch-size", help="Inference batch size.")] = 1,
+    concurrency: Annotated[
+        int,
+        typer.Option(
+            "--concurrency",
+            min=1,
+            max=64,
+            help="Maximum concurrent sample dispatches.",
+        ),
+    ] = 1,
+    repeats: Annotated[
+        int,
+        typer.Option(
+            "--repeats",
+            min=1,
+            max=32,
+            help="Number of generation repeats per sample.",
+        ),
+    ] = 1,
+    reasoning_effort: Annotated[
+        str | None,
+        typer.Option(
+            "--reasoning-effort",
+            help="Optional reasoning_effort parameter forwarded to model API.",
+        ),
+    ] = None,
+    filter_names: Annotated[
+        list[str] | None,
+        typer.Option("--filter", help="Post-processing filter preset(s) to apply."),
+    ] = None,
+    resume: Annotated[
+        str | None,
+        typer.Option(
+            "--resume",
+            help="Resume an interrupted run from a receipt directory or run_id.",
+        ),
+    ] = None,
+    rerun_failed: Annotated[
+        Path | None,
+        typer.Option(
+            "--rerun-failed",
+            help="Re-run only failed/truncated items from a receipt directory.",
+        ),
+    ] = None,
+    failed_mode: Annotated[
+        str,
+        typer.Option(
+            "--failed-mode",
+            help="Failure detection mode for --rerun-failed: errors or metric.",
+        ),
+    ] = "errors",
+    continue_on_error: Annotated[
+        bool,
+        typer.Option(
+            "--continue-on-error",
+            help="Record per-sample gateway/judge errors into receipt instead of aborting.",
+        ),
+    ] = False,
     max_cost_usd: Annotated[
         float | None,
         typer.Option("--max-cost-usd", help="Hard USD spend cap circuit breaker."),
@@ -147,10 +209,96 @@ def cmd_run(
 ) -> None:
     """Execute an evaluation run and emit a Portable Eval Receipt."""
     try:
+        if failed_mode not in {"errors", "metric"}:
+            raise ValueError(f"--failed-mode must be 'errors' or 'metric', got '{failed_mode}'.")
+        if resume is not None and rerun_failed is not None:
+            raise ValueError("Cannot combine --resume and --rerun-failed in the same invocation.")
+        eff_failed_mode: FailedMode = "metric" if failed_mode == "metric" else "errors"
+
+        saved_cfg: dict[str, Any] = {}
+        inferred_task: Path | None = None
+        inferred_output: Path | None = None
+        if resume is not None:
+            run_state = RunStateStore(resolve_cache_dir(cache_dir))
+            resume_ctx = load_resume_samples(resume, run_state=run_state)
+            if resume_ctx.run_record is not None:
+                saved_cfg = dict(resume_ctx.run_record.config_json)
+                if resume_ctx.run_record.task_path:
+                    inferred_task = Path(resume_ctx.run_record.task_path)
+                if resume_ctx.run_record.output_dir:
+                    inferred_output = Path(resume_ctx.run_record.output_dir)
+            if resume_ctx.source_manifest is not None:
+                if not saved_cfg:
+                    saved_cfg = dict(resume_ctx.source_manifest.redacted_config)
+                if inferred_task is None and resume_ctx.source_manifest.task_path:
+                    inferred_task = Path(resume_ctx.source_manifest.task_path)
+            if resume_ctx.source_dir is not None:
+                inferred_output = resume_ctx.source_dir
+        elif rerun_failed is not None:
+            orig_manifest_path = rerun_failed / "manifest.json"
+            if not orig_manifest_path.is_file():
+                raise FileNotFoundError(
+                    f"Receipt directory for --rerun-failed is missing manifest.json: "
+                    f"{rerun_failed}"
+                )
+            orig_manifest = ReceiptManifest.model_validate_json(
+                orig_manifest_path.read_text(encoding="utf-8")
+            )
+            saved_cfg = dict(orig_manifest.redacted_config)
+            if orig_manifest.task_path:
+                inferred_task = Path(orig_manifest.task_path)
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            inferred_output = Path(f"{rerun_failed}-rerun-{ts}")
+
+        eff_base_url = (
+            base_url
+            if _is_cli_set(ctx, "base_url")
+            else (str(saved_cfg["base_url"]) if saved_cfg.get("base_url") else base_url)
+        )
+        eff_judge_model = (
+            judge_model
+            if _is_cli_set(ctx, "judge_model")
+            else (str(saved_cfg["judge_model"]) if saved_cfg.get("judge_model") else judge_model)
+        )
+        eff_judge_base_url = (
+            judge_base_url
+            if _is_cli_set(ctx, "judge_base_url")
+            else (
+                str(saved_cfg["judge_base_url"])
+                if saved_cfg.get("judge_base_url")
+                else judge_base_url
+            )
+        )
+        eff_fallback_judge_model = (
+            fallback_judge_model
+            if _is_cli_set(ctx, "fallback_judge_model")
+            else (
+                str(saved_cfg["fallback_judge_model"])
+                if saved_cfg.get("fallback_judge_model")
+                else fallback_judge_model
+            )
+        )
+        eff_filters: list[str] | None = (
+            filter_names
+            if _is_cli_set(ctx, "filter_names")
+            else (
+                [str(f) for f in saved_cfg["filters"]]
+                if isinstance(saved_cfg.get("filters"), list) and saved_cfg["filters"]
+                else filter_names
+            )
+        )
+        eff_continue_on_error = (
+            continue_on_error
+            if _is_cli_set(ctx, "continue_on_error")
+            else bool(saved_cfg.get("continue_on_error", continue_on_error))
+        )
+
         if config is not None:
             overrides: dict[str, Any] = {}
             if task is not None:
                 overrides["tasks"] = [str(task)]
+            elif inferred_task is not None:
+                overrides["tasks"] = [str(inferred_task)]
             if _is_cli_set(ctx, "model"):
                 overrides["model_backend"] = model
             if _is_cli_set(ctx, "model_id") and model_id is not None:
@@ -159,6 +307,12 @@ def cmd_run(
                 overrides["limit"] = limit
             if _is_cli_set(ctx, "batch_size"):
                 overrides["batch_size"] = batch_size
+            if _is_cli_set(ctx, "concurrency"):
+                overrides["concurrency"] = concurrency
+            if _is_cli_set(ctx, "repeats"):
+                overrides["repeats"] = repeats
+            if _is_cli_set(ctx, "reasoning_effort") and reasoning_effort is not None:
+                overrides["reasoning_effort"] = reasoning_effort
             if _is_cli_set(ctx, "dtype") and dtype is not None:
                 overrides["dtype"] = dtype
             if _is_cli_set(ctx, "quantization") and quantization is not None:
@@ -181,33 +335,136 @@ def cmd_run(
                 overrides["cache_dir"] = str(cache_dir)
             if _is_cli_set(ctx, "output"):
                 overrides["output_dir"] = str(output)
+            elif inferred_output is not None:
+                overrides["output_dir"] = str(inferred_output)
             if _is_cli_set(ctx, "bootstrap_iters"):
                 overrides["bootstrap_iters"] = bootstrap_iters
             if _is_cli_set(ctx, "max_cost_usd") and max_cost_usd is not None:
                 overrides["limits"] = {"max_cost_usd": max_cost_usd}
             cfg = load_run_config(config, cli_overrides=overrides)
         else:
-            if task is None:
+            eff_task = task if task is not None else inferred_task
+            if eff_task is None:
                 raise ValueError("Provide either --task <path.yaml> or --config <run_config.yaml>.")
+            eff_model = (
+                model
+                if _is_cli_set(ctx, "model")
+                else str(saved_cfg.get("model_backend") or model)
+            )
+            if _is_cli_set(ctx, "model_id") and model_id is not None:
+                eff_model_id = model_id
+            elif saved_cfg.get("model_id"):
+                eff_model_id = str(saved_cfg["model_id"])
+            else:
+                eff_model_id = "mock-deterministic" if eff_model == "mock" else eff_model
+            eff_output = output if _is_cli_set(ctx, "output") else (inferred_output or output)
+            eff_concurrency = (
+                concurrency
+                if _is_cli_set(ctx, "concurrency")
+                else int(saved_cfg.get("concurrency") or concurrency)
+            )
+            eff_repeats = (
+                repeats
+                if _is_cli_set(ctx, "repeats")
+                else int(saved_cfg.get("repeats") or repeats)
+            )
+            eff_reasoning_effort = (
+                reasoning_effort
+                if _is_cli_set(ctx, "reasoning_effort")
+                else (
+                    str(saved_cfg["reasoning_effort"])
+                    if saved_cfg.get("reasoning_effort")
+                    else reasoning_effort
+                )
+            )
+            eff_enable_thinking = (
+                enable_thinking
+                if _is_cli_set(ctx, "enable_thinking")
+                else bool(saved_cfg.get("enable_thinking", enable_thinking))
+            )
+            eff_think_end_token = (
+                think_end_token
+                if _is_cli_set(ctx, "think_end_token")
+                else (
+                    str(saved_cfg["think_end_token"])
+                    if saved_cfg.get("think_end_token")
+                    else think_end_token
+                )
+            )
+            eff_apply_chat = (
+                apply_chat_template
+                if _is_cli_set(ctx, "apply_chat_template")
+                else bool(saved_cfg.get("apply_chat_template", apply_chat_template))
+            )
+            eff_add_bos = (
+                add_bos_token
+                if _is_cli_set(ctx, "add_bos_token")
+                else saved_cfg.get("add_bos_token", add_bos_token)
+            )
+            eff_trust_remote = (
+                trust_remote_code
+                if _is_cli_set(ctx, "trust_remote_code")
+                else bool(saved_cfg.get("trust_remote_code", trust_remote_code))
+            )
+            eff_bootstrap_iters = (
+                bootstrap_iters
+                if _is_cli_set(ctx, "bootstrap_iters")
+                else int(
+                    saved_cfg["bootstrap_iters"]
+                    if saved_cfg.get("bootstrap_iters") is not None
+                    else bootstrap_iters
+                )
+            )
+            eff_max_cost = (
+                max_cost_usd
+                if _is_cli_set(ctx, "max_cost_usd")
+                else (
+                    float(saved_cfg["max_cost_usd"])
+                    if saved_cfg.get("max_cost_usd") is not None
+                    else max_cost_usd
+                )
+            )
+            eff_limit = (
+                limit
+                if _is_cli_set(ctx, "limit")
+                else (int(saved_cfg["limit"]) if saved_cfg.get("limit") is not None else limit)
+            )
+            eff_dtype = (
+                dtype
+                if _is_cli_set(ctx, "dtype")
+                else (str(saved_cfg["dtype"]) if saved_cfg.get("dtype") else dtype)
+            )
+            eff_quant = (
+                quantization
+                if _is_cli_set(ctx, "quantization")
+                else (
+                    str(saved_cfg["quantization"])
+                    if saved_cfg.get("quantization")
+                    else quantization
+                )
+            )
             cfg = EvalRunConfig(
-                model_backend=model,
-                model_id=model_id or ("mock-deterministic" if model == "mock" else model),
-                tasks=[str(task)],
+                model_backend=eff_model,
+                model_id=eff_model_id,
+                tasks=[str(eff_task)],
                 plugins=plugins or [],
-                limit=limit,
+                limit=eff_limit,
                 batch_size=batch_size,
-                dtype=dtype,
-                quantization=quantization,
-                apply_chat_template=apply_chat_template,
-                add_bos_token=add_bos_token,
-                enable_thinking=enable_thinking,
-                think_end_token=think_end_token,
-                trust_remote_code=trust_remote_code,
+                concurrency=eff_concurrency,
+                repeats=eff_repeats,
+                reasoning_effort=eff_reasoning_effort,
+                dtype=eff_dtype,
+                quantization=eff_quant,
+                apply_chat_template=eff_apply_chat,
+                add_bos_token=eff_add_bos,
+                enable_thinking=eff_enable_thinking,
+                think_end_token=eff_think_end_token,
+                trust_remote_code=eff_trust_remote,
                 use_cache=use_cache,
                 cache_dir=cache_dir,
-                output_dir=output,
-                bootstrap_iters=bootstrap_iters,
-                limits=RuntimeLimits(max_cost_usd=max_cost_usd),
+                output_dir=eff_output,
+                bootstrap_iters=eff_bootstrap_iters,
+                limits=RuntimeLimits(max_cost_usd=eff_max_cost),
             )
 
         resolved_task = task if task is not None else (Path(cfg.tasks[0]) if cfg.tasks else None)
@@ -232,21 +489,26 @@ def cmd_run(
 
         judge = (
             build_judge_from_args(
-                judge_model,
-                judge_base_url=judge_base_url,
-                fallback_judge_model=fallback_judge_model,
+                eff_judge_model,
+                judge_base_url=eff_judge_base_url,
+                fallback_judge_model=eff_fallback_judge_model,
             )
-            if judge_model
+            if eff_judge_model
             else None
         )
         manifest = run_evaluation(
             resolved_task,
             config=cfg,
             output_dir=cfg.output_dir,
-            base_url=base_url,
+            base_url=eff_base_url,
             plugins=cfg.plugins or None,
             judge=judge,
             do_sample=do_sample,
+            resume_from=resume,
+            rerun_failed_from=rerun_failed,
+            failed_mode=eff_failed_mode,
+            filter_names=eff_filters,
+            continue_on_error=eff_continue_on_error,
         )
         console.print(
             f"[bold green]COMPLETED:[/bold green] {manifest.task_name} "
@@ -449,6 +711,10 @@ def cmd_score(
         str | None,
         typer.Option("--fallback-judge-model", help="Optional fallback judge model ID."),
     ] = None,
+    filter_names: Annotated[
+        list[str] | None,
+        typer.Option("--filter", help="Post-processing filter preset(s) to apply."),
+    ] = None,
 ) -> None:
     """Re-score saved raw responses offline without calling any model backend."""
     try:
@@ -467,6 +733,7 @@ def cmd_score(
             task_path=task,
             trust_remote_code=trust_remote_code,
             judge=judge,
+            filter_names=filter_names,
         )
         metrics_str = ", ".join(
             f"{k}={v.value:.4f}" for k, v in sorted(manifest.metrics.items())
@@ -475,6 +742,25 @@ def cmd_score(
             f"[bold green]SCORED OFFLINE:[/bold green] {manifest.task_name} "
             f"({metrics_str}) -> {output or receipt}"
         )
+        if manifest.metric_diff is not None:
+            diff = manifest.metric_diff
+            if diff.omitted:
+                console.print(
+                    f"[bold yellow]WARNING: Omitted metrics from source receipt: "
+                    f"{', '.join(diff.omitted)}[/bold yellow]"
+                )
+            retained_s = ", ".join(diff.retained) if diff.retained else "none"
+            added_s = ", ".join(diff.added) if diff.added else "none"
+            omitted_s = ", ".join(diff.omitted) if diff.omitted else "none"
+            console.print(
+                f"Metric Diff: retained=[{retained_s}], added=[{added_s}], omitted=[{omitted_s}]"
+            )
+            for d in diff.deltas:
+                sign = "+" if d.delta > 0 else ""
+                console.print(
+                    f"  {d.metric}: {d.previous_value:.4f} -> {d.new_value:.4f} "
+                    f"({sign}{d.delta:.4f})"
+                )
     except Exception as exc:
         console.print(f"[bold red]ERROR:[/bold red] {escape(redact_secrets(str(exc)))}")
         raise typer.Exit(code=1) from None
@@ -559,6 +845,13 @@ def cmd_ui(
     reload: Annotated[
         bool, typer.Option("--reload", help="Enable auto-reload for backend development.")
     ] = False,
+    allow_unsafe_plugins: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unsafe-plugins",
+            help="Allow Tier 3 Python plugins in Web Studio (unsafe for untrusted tasks).",
+        ),
+    ] = False,
 ) -> None:
     """Launch the local-first Evaluation Studio server and SPA."""
     import contextlib
@@ -627,13 +920,104 @@ def cmd_ui(
                 factory=True,
             )
         else:
-            web_app = create_app()
+            web_app = (
+                create_app(allow_unsafe_plugins=True)
+                if allow_unsafe_plugins
+                else create_app()
+            )
             uvicorn.run(web_app, host=host, port=port)
     except typer.Exit:
         raise
     except Exception as exc:
         console.print(f"[bold red]ERROR:[/bold red] {escape(redact_secrets(str(exc)))}")
         raise typer.Exit(code=1) from None
+
+
+@app.command("import")
+def cmd_import(
+    source: Annotated[
+        str,
+        typer.Argument(help="Hugging Face ref (hf:<org>/<dataset>) or starter:<id>."),
+    ],
+    output_dir: Annotated[
+        Path, typer.Option("--output-dir", "-o", help="Target tasks directory.")
+    ] = Path("tasks"),
+    config: Annotated[
+        str | None, typer.Option("--config", help="Optional Hugging Face dataset config.")
+    ] = None,
+    split: Annotated[str, typer.Option("--split", help="Dataset split.")] = "test",
+    limit: Annotated[int, typer.Option("--limit", help="Maximum rows to import.")] = 50,
+    question_col: Annotated[
+        str | None, typer.Option("--question-col", help="Question/prompt column name.")
+    ] = None,
+    target_col: Annotated[
+        str | None, typer.Option("--target-col", help="Answer/target column name.")
+    ] = None,
+    choices_col: Annotated[
+        str | None, typer.Option("--choices-col", help="Optional MCQA choices column name.")
+    ] = None,
+    task_name: Annotated[
+        str | None, typer.Option("--name", help="Override generated task name.")
+    ] = None,
+    filename: Annotated[
+        str | None, typer.Option("--filename", help="Output task YAML filename.")
+    ] = None,
+) -> None:
+    """Import a Hugging Face dataset or offline clinical starter pack into tasks/."""
+    from eval_studio.tasks.importers import import_hf_dataset, materialize_starter_template
+
+    try:
+        cleaned = source.strip()
+        if cleaned.startswith("starter:"):
+            res = materialize_starter_template(
+                cleaned[len("starter:") :].strip(),
+                tasks_dir=output_dir,
+                filename=filename,
+            )
+        else:
+            res = import_hf_dataset(
+                cleaned,
+                tasks_dir=output_dir,
+                config=config,
+                split=split,
+                limit=limit,
+                question_col=question_col,
+                target_col=target_col,
+                choices_col=choices_col,
+                task_name=task_name,
+                filename=filename,
+            )
+        console.print(
+            f"[bold green]IMPORTED:[/bold green] {res.task_name} "
+            f"({res.num_samples} samples, {res.output_type}) -> {res.task_path}"
+        )
+    except Exception as exc:
+        console.print(f"[bold red]ERROR:[/bold red] {escape(redact_secrets(str(exc)))}")
+        raise typer.Exit(code=1) from None
+
+
+@app.command("discover")
+def cmd_discover(
+    timeout: Annotated[
+        float, typer.Option("--timeout", help="Per-endpoint probe timeout in seconds (<= 1.0).")
+    ] = 0.8,
+) -> None:
+    """Discover local Ollama, LM Studio, vLLM, and llama.cpp inference servers."""
+    from eval_studio.gateway.discovery import discover_local_endpoints
+
+    endpoints = discover_local_endpoints(timeout_seconds=timeout)
+    reachable_count = 0
+    for ep in endpoints:
+        if ep.reachable:
+            reachable_count += 1
+            model_list = ", ".join(m.id for m in ep.models) if ep.models else "(no models listed)"
+            console.print(
+                f"[bold green]ONLINE[/bold green] {ep.name} @ {ep.base_url} "
+                f"({ep.latency_ms} ms): {model_list}"
+            )
+        else:
+            console.print(f"[dim]OFFLINE[/dim] {ep.name} @ {ep.base_url}")
+    console.print(f"Discovered {reachable_count}/{len(endpoints)} local inference server(s).")
 
 
 def main() -> None:

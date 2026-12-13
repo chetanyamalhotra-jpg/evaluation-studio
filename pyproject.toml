@@ -92,6 +92,9 @@ take_first = "eval_studio.scoring.filters:TakeFirstFilter"
 take_first_k = "eval_studio.scoring.filters:TakeFirstKFilter"
 majority_vote = "eval_studio.scoring.filters:MajorityVoteFilter"
 think_strip = "eval_studio.scoring.filters:ThinkStripFilter"
+unicode_dash_normalize = "eval_studio.scoring.filters:UnicodeDashNormalizeFilter"
+clinical_unit_strip = "eval_studio.scoring.filters:ClinicalUnitStripFilter"
+clinical_normalize = "eval_studio.scoring.filters:ClinicalNormalizeFilter"
 
 [project.entry-points."eval_studio.metrics"]
 acc = "eval_studio.scoring.metrics:acc"

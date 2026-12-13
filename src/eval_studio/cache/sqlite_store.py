@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,14 @@ class SQLiteCacheStore:
         else:
             self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
+        return conn
 
     @classmethod
     def for_rank(cls, cache_dir: Path, *, rank: int = 0) -> SQLiteCacheStore:
@@ -33,7 +41,7 @@ class SQLiteCacheStore:
         return cls(cache_dir / f"responses_rank_{rank}.sqlite3", rank=rank)
 
     def _init_schema(self) -> None:
-        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+        with self._lock, contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS responses ("
                 "fingerprint TEXT PRIMARY KEY, "
@@ -44,7 +52,7 @@ class SQLiteCacheStore:
         """Look up a cached response payload; always bypasses when do_sample=True."""
         if do_sample:
             return None
-        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+        with self._lock, contextlib.closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT payload_json FROM responses WHERE fingerprint = ?",
                 (fingerprint,),
@@ -65,7 +73,7 @@ class SQLiteCacheStore:
         if do_sample:
             return
         serialized = redact_secrets(json.dumps(payload, sort_keys=True, ensure_ascii=False))
-        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+        with self._lock, contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 "INSERT OR REPLACE INTO responses (fingerprint, payload_json) VALUES (?, ?)",
                 (fingerprint, serialized),

@@ -1,9 +1,10 @@
-import { KeyRound, PlugZap, Save, Trash2 } from "lucide-react";
+import { KeyRound, PlugZap, Radar, Save, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { Card, ErrorBanner, StatusBadge } from "../components/common";
 import type {
   ByokStatusResponse,
+  DiscoveredLocalEndpoint,
   ProviderPreset,
   SecretRole,
   TestConnectionResponse,
@@ -19,6 +20,8 @@ export function SettingsPage() {
   const [pingModel, setPingModel] = useState("mock-deterministic");
   const [pingBackend, setPingBackend] = useState<"mock" | "http-byok">("mock");
   const [pingBaseUrl, setPingBaseUrl] = useState("");
+  const [localEndpoints, setLocalEndpoints] = useState<DiscoveredLocalEndpoint[]>([]);
+  const [scanningLocal, setScanningLocal] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = async () => {
@@ -70,6 +73,19 @@ export function SettingsPage() {
       setPingResult(res);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Connection test failed.");
+    }
+  };
+
+  const handleScanLocal = async () => {
+    setError(null);
+    setScanningLocal(true);
+    try {
+      const res = await api.discoverLocalEndpoints();
+      setLocalEndpoints(res.endpoints);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Local endpoint discovery failed.");
+    } finally {
+      setScanningLocal(false);
     }
   };
 
@@ -191,8 +207,64 @@ export function SettingsPage() {
       </Card>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <Card title="Connection health check" subtitle="Ping MockGateway or live HttpBYOKGateway">
+        <Card
+          title="Connection health check"
+          subtitle="Ping MockGateway, live HttpBYOKGateway, or local Ollama/LM Studio/vLLM"
+          actions={
+            <button
+              type="button"
+              disabled={scanningLocal}
+              onClick={() => void handleScanLocal()}
+              className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 font-medium hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+              style={{ borderColor: "var(--border-subtle)", color: "var(--accent-cyan)" }}
+            >
+              <Radar className="h-4 w-4" />
+              {scanningLocal ? "Scanning..." : "Scan local endpoints"}
+            </button>
+          }
+        >
           <div className="space-y-4">
+            {localEndpoints.length > 0 && (
+              <div
+                className="divide-y rounded-md border"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                {localEndpoints.map((ep) => (
+                  <div key={ep.provider} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-ui-sm">
+                    <div>
+                      <span className="font-medium">{ep.name}</span>{" "}
+                      <span className="font-mono-num" style={{ color: "var(--text-muted)" }}>
+                        ({ep.base_url})
+                      </span>
+                    </div>
+                    {ep.reachable ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span style={{ color: "var(--accent-emerald)" }}>
+                          Online ({ep.latency_ms ?? 0} ms)
+                        </span>
+                        {ep.models.slice(0, 3).map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setPingBackend("http-byok");
+                              setPingModel(m.id);
+                              setPingBaseUrl(m.base_url);
+                            }}
+                            className="font-mono-num cursor-pointer rounded border px-2 py-0.5 hover:bg-[var(--bg-elevated)]"
+                            style={{ borderColor: "var(--border-subtle)", color: "var(--accent-cyan)" }}
+                          >
+                            {m.id} ($0.00)
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <span style={{ color: "var(--text-muted)" }}>Offline</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div
                 role="radiogroup"

@@ -25,5 +25,14 @@ export default defineConfig({
     outDir: "../src/eval_studio/web/static",
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react-router-dom"],
+          "charts-vendor": ["recharts"],
+          "icons-vendor": ["lucide-react"],
+        },
+      },
+    },
   },
 });

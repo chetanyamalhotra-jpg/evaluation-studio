@@ -12,9 +12,20 @@ from typing import Any
 
 from eval_studio import __version__
 from eval_studio.cache.fingerprint import compute_request_fingerprint, resolve_cache_dir
+from eval_studio.cache.run_state import RunStateStore
 from eval_studio.cache.sqlite_store import SQLiteCacheStore
 from eval_studio.cache.wal import JsonlWriteAheadLog
 from eval_studio.core.config import EvalRunConfig
+from eval_studio.core.execution import (
+    FailedMode,
+    apply_symmetric_target_steps,
+    compose_filter_ensembles,
+    execute_olmes_bounded,
+    execute_samples_bounded,
+    load_rerun_failed_context,
+    load_resume_samples,
+    validate_filter_names,
+)
 from eval_studio.core.registry import get_registry, load_plugins
 from eval_studio.core.schema import (
     ChatContentPart,
@@ -40,9 +51,11 @@ from eval_studio.receipts.manifest import (
     ReceiptManifest,
     build_reproduce_command,
     compute_manifest_digest,
+    compute_metric_coverage_diff,
 )
 from eval_studio.receipts.render import render_receipt_html, render_receipt_markdown
 from eval_studio.scoring.filters import (
+    ClinicalNormalizeFilter,
     Filter,
     FilterEnsemble,
     MajorityVoteFilter,
@@ -50,7 +63,6 @@ from eval_studio.scoring.filters import (
     TakeFirstFilter,
     TakeFirstKFilter,
     ThinkStripFilter,
-    build_olmes_dual_prompts,
     select_olmes_best_format,
 )
 from eval_studio.scoring.judge import JudgeRubric, LLMJudge
@@ -63,8 +75,11 @@ from eval_studio.scoring.metrics import (
     brier_score,
     byte_perplexity,
     classification_f1,
+    clinical_normalized_match,
     exact_match,
     numeric_exact_match,
+    token_f1,
+    whole_word_match,
     word_perplexity,
 )
 from eval_studio.stats.aggregation import SubtaskStats, aggregate_group
@@ -144,6 +159,7 @@ def _instantiate_gateway(
     base_url: str | None = None,
     cost_guard: CostGuard | None = None,
     token_pricing: dict[str, float] | None = None,
+    max_concurrent: int = 8,
 ) -> InferenceGateway:
     if backend == "mock":
         return MockGateway(
@@ -158,6 +174,7 @@ def _instantiate_gateway(
             role=SecretRole.TARGET,
             cost_guard=cost_guard,
             token_pricing=token_pricing,
+            max_concurrent=max(1, max_concurrent),
         )
     cls_or_obj: Any = get_registry("eval_studio.models").get(backend)
     if isinstance(cls_or_obj, type):
@@ -386,7 +403,11 @@ def _dispatch_cached_requests(
         if use_cache and not effective_do_sample:
             cached = wal_cache.get(fp) or sqlite_store.get(fp, do_sample=effective_do_sample)
         if cached is not None:
-            results[idx] = EvalResponse.model_validate(cached)
+            parsed_cached = EvalResponse.model_validate(cached)
+            if not parsed_cached.thinking_truncated and not parsed_cached.metadata.get("error"):
+                results[idx] = parsed_cached
+            else:
+                misses.append((idx, req, fp))
         else:
             misses.append((idx, req, fp))
 
@@ -404,7 +425,12 @@ def _dispatch_cached_requests(
                 }
             }
         )
-        if use_cache and not effective_do_sample:
+        if (
+            use_cache
+            and not effective_do_sample
+            and not resp.thinking_truncated
+            and not resp.metadata.get("error")
+        ):
             dumped = resp.model_dump(mode="json")
             wal.append({"fingerprint": fp, "response": dumped})
             sqlite_store.put(fp, dumped, do_sample=effective_do_sample)
@@ -515,8 +541,9 @@ def _score_sample(
                         if 0 <= target_idx < len(eff_choices)
                         else str(sample.target)
                     )
+                    effective_gold = apply_symmetric_target_steps(ens, gold_text)
                     pipe_scores["exact_match"] = exact_match(
-                        filtered[0], gold_text, ignore_case=ignore_case
+                        filtered[0], effective_gold, ignore_case=ignore_case
                     )
             if judge is not None:
                 verdict = judge.grade(
@@ -533,6 +560,7 @@ def _score_sample(
             filtered = ens.apply(raw_texts)
             filtered_responses[ens.name] = filtered
             pred_text = filtered[0] if filtered else ""
+            effective_ref = apply_symmetric_target_steps(ens, ref_text)
             pipe_scores = {}
 
             if custom_scorer is not None and hasattr(custom_scorer, "score") and raw_responses:
@@ -541,15 +569,61 @@ def _score_sample(
                     for k, v in scored_dict.items():
                         pipe_scores[str(k)] = float(v)
 
+            clinical_flt = next(
+                (f for f in ens.filters if isinstance(f, ClinicalNormalizeFilter)),
+                None,
+            )
+            strict_pred_text = pred_text
+            if clinical_flt is not None:
+                non_clinical_steps = [
+                    f for f in ens.filters if not isinstance(f, ClinicalNormalizeFilter)
+                ]
+                if non_clinical_steps:
+                    strict_ens = FilterEnsemble(name="_strict", filters=non_clinical_steps)
+                    strict_applied = strict_ens.apply(raw_texts)
+                    strict_pred_text = strict_applied[0] if strict_applied else ""
+                else:
+                    strict_pred_text = raw_texts[0] if raw_texts else ""
+
             for m_name in spec.metrics:
                 if m_name in pipe_scores:
                     continue
                 if m_name == "exact_match":
+                    strict_ref = (
+                        ref_text
+                        if clinical_flt is not None
+                        else effective_ref
+                    )
                     pipe_scores["exact_match"] = exact_match(
-                        pred_text, ref_text, ignore_case=ignore_case
+                        strict_pred_text, strict_ref, ignore_case=ignore_case
+                    )
+                elif m_name == "clinical_normalized_match":
+                    allow_unitless = (
+                        clinical_flt.allow_unitless_reference
+                        if clinical_flt is not None
+                        else False
+                    )
+                    suffixes = (
+                        clinical_flt.boilerplate_suffixes
+                        if clinical_flt is not None
+                        else ()
+                    )
+                    pipe_scores["clinical_normalized_match"] = clinical_normalized_match(
+                        strict_pred_text,
+                        ref_text,
+                        allow_unitless_reference=allow_unitless,
+                        boilerplate_suffixes=suffixes,
                     )
                 elif m_name == "numeric_exact_match":
-                    pipe_scores["numeric_exact_match"] = numeric_exact_match(pred_text, ref_text)
+                    pipe_scores["numeric_exact_match"] = numeric_exact_match(
+                        pred_text, effective_ref
+                    )
+                elif m_name in ("token_f1", "squad_f1"):
+                    pipe_scores[m_name] = token_f1(pred_text, effective_ref)
+                elif m_name == "whole_word_match":
+                    pipe_scores["whole_word_match"] = whole_word_match(
+                        pred_text, effective_ref, ignore_case=ignore_case
+                    )
                 elif m_name == "bits_per_byte":
                     ll_val = (
                         raw_responses[0].loglikelihood
@@ -575,9 +649,17 @@ def _score_sample(
                     try:
                         fn: Any = get_registry("eval_studio.metrics").get(m_name)
                         if callable(fn):
-                            pipe_scores[m_name] = float(fn(pred_text, ref_text))
+                            pipe_scores[m_name] = float(fn(pred_text, effective_ref))
                     except Exception:
                         pass
+
+            if clinical_flt is not None and "clinical_normalized_match" not in pipe_scores:
+                pipe_scores["clinical_normalized_match"] = clinical_normalized_match(
+                    strict_pred_text,
+                    ref_text,
+                    allow_unitless_reference=clinical_flt.allow_unitless_reference,
+                    boilerplate_suffixes=clinical_flt.boilerplate_suffixes,
+                )
 
             if judge is not None:
                 verdict = judge.grade(
@@ -736,8 +818,18 @@ def run_evaluation(
     judge: LLMJudge | None = None,
     do_sample: bool = False,
     on_progress: ProgressCallback | None = None,
+    resume_from: str | Path | None = None,
+    rerun_failed_from: Path | None = None,
+    failed_mode: FailedMode = "errors",
+    filter_names: Sequence[str] | None = None,
+    continue_on_error: bool = False,
 ) -> ReceiptManifest:
     """Execute the full 4-stage evaluation pipeline and write a Portable Eval Receipt bundle."""
+    if resume_from is not None and rerun_failed_from is not None:
+        raise ValueError("Cannot specify both resume_from and rerun_failed_from.")
+    if failed_mode not in ("errors", "metric"):
+        raise ValueError(f"Invalid failed_mode '{failed_mode}'; expected 'errors' or 'metric'.")
+
     if plugins:
         load_plugins(plugins, trust_remote_code=config.trust_remote_code)
 
@@ -752,6 +844,12 @@ def run_evaluation(
     if not val.valid:
         raise ValueError("; ".join(val.errors))
 
+    cleaned_filters = validate_filter_names(filter_names) if filter_names else []
+    if cleaned_filters:
+        spec = spec.model_copy(
+            update={"filter_ensembles": compose_filter_ensembles(cleaned_filters)}
+        )
+
     samples = load_samples(spec, base_dir=task_path.parent)
     if config.limit is not None:
         samples = samples[: config.limit]
@@ -761,6 +859,14 @@ def run_evaluation(
     pricing = _extract_pricing(spec)
     cost_guard = CostGuard(max_cost_usd=config.limits.max_cost_usd)
     effective_do_sample = do_sample or bool(spec.generation_kwargs.get("do_sample", False))
+    repeats = max(config.repeats, int(spec.generation_kwargs.get("repeats", 1)))
+    eff_gen_kwargs = dict(spec.generation_kwargs)
+    raw_reasoning_effort = config.reasoning_effort or eff_gen_kwargs.get("reasoning_effort")
+    eff_reasoning_effort: str | None = (
+        str(raw_reasoning_effort) if raw_reasoning_effort is not None else None
+    )
+    if eff_reasoning_effort is not None:
+        eff_gen_kwargs["reasoning_effort"] = eff_reasoning_effort
 
     gw: InferenceGateway = (
         gateway
@@ -771,12 +877,49 @@ def run_evaluation(
             base_url=base_url,
             cost_guard=cost_guard,
             token_pricing=pricing,
+            max_concurrent=config.concurrency,
         )
+    )
+
+    judge_model = judge.judge_model_id if judge is not None else None
+    judge_base_url = getattr(judge.gateway, "base_url", None) if judge is not None else None
+    fallback_judge_model = (
+        getattr(judge.fallback_judge, "model_id", None)
+        if judge is not None and judge.fallback_judge is not None
+        else None
+    )
+    eff_base_url: str | None = base_url or (
+        getattr(gw, "base_url", None) if isinstance(gw, HttpBYOKGateway) else None
     )
 
     cache_root = resolve_cache_dir(config.cache_dir)
     wal = JsonlWriteAheadLog(cache_root / "wal.jsonl")
     sqlite_store = SQLiteCacheStore.for_rank(cache_root, rank=0)
+    run_state = RunStateStore(cache_root)
+
+    run_state_cfg: dict[str, Any] = {
+        "model_backend": config.model_backend,
+        "model_id": gw.model_id,
+        "base_url": eff_base_url,
+        "judge_model": judge_model,
+        "judge_base_url": judge_base_url,
+        "fallback_judge_model": fallback_judge_model,
+        "limit": config.limit,
+        "repeats": repeats,
+        "concurrency": config.concurrency,
+        "olmes_enabled": bool(spec.olmes is not None and spec.olmes.enabled),
+        "enable_thinking": config.enable_thinking,
+        "think_end_token": config.think_end_token,
+        "apply_chat_template": config.apply_chat_template,
+        "add_bos_token": config.add_bos_token,
+        "bootstrap_iters": config.bootstrap_iters,
+        "max_cost_usd": config.limits.max_cost_usd,
+        "trust_remote_code": config.trust_remote_code,
+        "filters": cleaned_filters,
+        "filter_ensembles": [fe.model_dump(mode="json") for fe in spec.filter_ensembles],
+        "reasoning_effort": eff_reasoning_effort,
+        "continue_on_error": continue_on_error,
+    }
 
     # Hydrate WAL records into lookup map for zero-duplicate mid-run resume
     wal_cache: dict[str, dict[str, Any]] = {}
@@ -784,11 +927,63 @@ def run_evaluation(
         for rec in wal.read_all():
             fp = rec.get("fingerprint")
             resp_data = rec.get("response")
-            if isinstance(fp, str) and isinstance(resp_data, dict):
+            if (
+                isinstance(fp, str)
+                and isinstance(resp_data, dict)
+                and not resp_data.get("thinking_truncated")
+                and not (
+                    isinstance(resp_data.get("metadata"), dict)
+                    and resp_data["metadata"].get("error")
+                )
+            ):
                 wal_cache[fp] = resp_data
 
     # Group task with subtasks: evaluate each subtask and aggregate micro + macro
     if spec.subtasks:
+        resolved_sub_paths: list[Path] = []
+        for sub_ref in spec.subtasks:
+            sp = Path(sub_ref)
+            if not sp.is_absolute() and not sp.is_file():
+                sp = task_path.parent / sp
+            resolved_sub_paths.append(sp)
+
+        group_resume_root: Path | None = None
+        group_parent_run_id: str | None = None
+        if resume_from is not None:
+            group_resume_ctx = load_resume_samples(resume_from, run_state=run_state)
+            group_resume_root = group_resume_ctx.source_dir
+            if group_resume_root is None or not any(
+                (group_resume_root / f"_subtask_{sp.stem}").is_dir()
+                for sp in resolved_sub_paths
+            ):
+                raise ValueError(
+                    f"Incompatible resume receipt structure for group task '{spec.name}': "
+                    f"expected '_subtask_*' directories under '{group_resume_root or resume_from}'."
+                )
+            group_parent_run_id = group_resume_ctx.parent_run_id
+        elif rerun_failed_from is not None:
+            rerun_root = Path(rerun_failed_from)
+            orig_grp_manifest_path = rerun_root / "manifest.json"
+            if not orig_grp_manifest_path.is_file():
+                raise ValueError(
+                    f"Group receipt directory for --rerun-failed is missing manifest.json: "
+                    f"{rerun_root}"
+                )
+            missing_subs = [
+                sp.stem
+                for sp in resolved_sub_paths
+                if not (rerun_root / f"_subtask_{sp.stem}" / "manifest.json").is_file()
+            ]
+            if missing_subs:
+                raise ValueError(
+                    f"Group receipt '{rerun_root}' is missing subtask receipt directories for: "
+                    f"{', '.join(missing_subs)}"
+                )
+            orig_grp_manifest = ReceiptManifest.model_validate_json(
+                orig_grp_manifest_path.read_text(encoding="utf-8")
+            )
+            group_parent_run_id = orig_grp_manifest.run_id
+
         all_scored: list[ScoredSample] = []
         subtask_manifests: list[ReceiptManifest] = []
         total_prompt_tokens = 0
@@ -796,18 +991,29 @@ def run_evaluation(
         total_cost_usd = 0.0
         total_group_samples = 0
         sub_info: list[tuple[Path, str, int]] = []
+        for sp in resolved_sub_paths:
+            s_spec = load_task_spec(sp, trust_remote_code=config.trust_remote_code)
+            s_samples = load_samples(s_spec, base_dir=sp.parent)
+            if config.limit is not None:
+                s_samples = s_samples[: config.limit]
+            n_sub = len(s_samples)
+            total_group_samples += n_sub
+            sub_info.append((sp, s_spec.name, n_sub))
+
+        run_state.upsert_run(
+            run_id=run_id,
+            output_dir=output_dir,
+            task_path=task_path,
+            task_sha256=task_sha256,
+            status="running",
+            config_json=run_state_cfg,
+            total_samples=total_group_samples,
+            completed_samples=0,
+            spent_usd=0.0,
+            parent_run_id=group_parent_run_id,
+        )
+
         if on_progress is not None:
-            for sub_ref in spec.subtasks:
-                sp = Path(sub_ref)
-                if not sp.is_absolute() and not sp.is_file():
-                    sp = task_path.parent / sp
-                s_spec = load_task_spec(sp, trust_remote_code=config.trust_remote_code)
-                s_samples = load_samples(s_spec, base_dir=sp.parent)
-                if config.limit is not None:
-                    s_samples = s_samples[: config.limit]
-                n_sub = len(s_samples)
-                total_group_samples += n_sub
-                sub_info.append((sp, s_spec.name, n_sub))
             _emit_progress(
                 on_progress,
                 {
@@ -822,85 +1028,117 @@ def run_evaluation(
         pt_offset = 0
         ct_offset = 0
         cost_offset = 0.0
-        for sub_idx, sub_ref in enumerate(spec.subtasks):
-            sub_path = Path(sub_ref)
-            if not sub_path.is_absolute() and not sub_path.is_file():
-                sub_path = task_path.parent / sub_path
-            sub_dir = output_dir / f"_subtask_{sub_path.stem}"
-            sub_cb: ProgressCallback | None = None
-            sub_count = 0
-            if on_progress is not None:
-                _, sub_name, sub_count = sub_info[sub_idx]
-                _emit_progress(
-                    on_progress,
-                    {
-                        "event": "subtask_started",
-                        "run_id": run_id,
-                        "task_name": spec.name,
-                        "subtask_name": sub_name,
-                        "subtask_index": sub_idx,
-                        "total_subtasks": len(spec.subtasks),
-                    },
+        try:
+            for sub_idx, sub_path in enumerate(resolved_sub_paths):
+                sub_dir = output_dir / f"_subtask_{sub_path.stem}"
+                sub_cb: ProgressCallback | None = None
+                sub_count = 0
+                if on_progress is not None:
+                    _, sub_name, sub_count = sub_info[sub_idx]
+                    _emit_progress(
+                        on_progress,
+                        {
+                            "event": "subtask_started",
+                            "run_id": run_id,
+                            "task_name": spec.name,
+                            "subtask_name": sub_name,
+                            "subtask_index": sub_idx,
+                            "total_subtasks": len(resolved_sub_paths),
+                        },
+                    )
+
+                    def _sub_progress(
+                        ev: dict[str, Any],
+                        *,
+                        _cb: ProgressCallback = on_progress,
+                        _idx_off: int = completed_offset,
+                        _pt_off: int = pt_offset,
+                        _ct_off: int = ct_offset,
+                        _cost_off: float = cost_offset,
+                    ) -> None:
+                        ev_type = ev.get("event")
+                        if ev_type in ("run_started", "completed"):
+                            return
+                        translated = dict(ev)
+                        translated["run_id"] = run_id
+                        if ev_type == "sample_scored":
+                            translated["index"] = _idx_off + int(ev.get("index", 0))
+                            translated["total"] = total_group_samples
+                            translated["spent_usd"] = _cost_off + float(ev.get("spent_usd", 0.0))
+                            translated["prompt_tokens"] = _pt_off + int(ev.get("prompt_tokens", 0))
+                            translated["completion_tokens"] = _ct_off + int(
+                                ev.get("completion_tokens", 0)
+                            )
+                        elif ev_type == "budget_exceeded":
+                            translated["index"] = _idx_off + int(ev.get("index", 0))
+                            translated["total"] = total_group_samples
+                            translated["spent_usd"] = max(
+                                _cost_off + float(ev.get("spent_usd", 0.0)),
+                                cost_guard.spent_usd,
+                            )
+                        _emit_progress(_cb, translated)
+
+                    sub_cb = _sub_progress
+
+                sub_resume_dir: Path | None = None
+                if group_resume_root is not None:
+                    candidate_sub_resume = group_resume_root / f"_subtask_{sub_path.stem}"
+                    if candidate_sub_resume.is_dir():
+                        sub_resume_dir = candidate_sub_resume
+                sub_rerun_dir: Path | None = (
+                    Path(rerun_failed_from) / f"_subtask_{sub_path.stem}"
+                    if rerun_failed_from is not None
+                    else None
                 )
 
-                def _sub_progress(
-                    ev: dict[str, Any],
-                    *,
-                    _cb: ProgressCallback = on_progress,
-                    _idx_off: int = completed_offset,
-                    _pt_off: int = pt_offset,
-                    _ct_off: int = ct_offset,
-                    _cost_off: float = cost_offset,
-                ) -> None:
-                    ev_type = ev.get("event")
-                    if ev_type in ("run_started", "completed"):
-                        return
-                    translated = dict(ev)
-                    translated["run_id"] = run_id
-                    if ev_type == "sample_scored":
-                        translated["index"] = _idx_off + int(ev.get("index", 0))
-                        translated["total"] = total_group_samples
-                        translated["spent_usd"] = _cost_off + float(ev.get("spent_usd", 0.0))
-                        translated["prompt_tokens"] = _pt_off + int(ev.get("prompt_tokens", 0))
-                        translated["completion_tokens"] = _ct_off + int(
-                            ev.get("completion_tokens", 0)
-                        )
-                    elif ev_type == "budget_exceeded":
-                        translated["index"] = _idx_off + int(ev.get("index", 0))
-                        translated["total"] = total_group_samples
-                        translated["spent_usd"] = max(
-                            _cost_off + float(ev.get("spent_usd", 0.0)),
-                            cost_guard.spent_usd,
-                        )
-                    _emit_progress(_cb, translated)
-
-                sub_cb = _sub_progress
-
-            sub_manifest = run_evaluation(
-                sub_path,
-                config=config,
-                output_dir=sub_dir,
-                base_url=base_url,
-                plugins=None,
-                gateway=gw,
-                judge=judge,
-                do_sample=effective_do_sample,
-                on_progress=sub_cb,
+                sub_manifest = run_evaluation(
+                    sub_path,
+                    config=config,
+                    output_dir=sub_dir,
+                    base_url=base_url,
+                    plugins=None,
+                    gateway=gw,
+                    judge=judge,
+                    do_sample=effective_do_sample,
+                    on_progress=sub_cb,
+                    resume_from=sub_resume_dir,
+                    rerun_failed_from=sub_rerun_dir,
+                    failed_mode=failed_mode,
+                    filter_names=cleaned_filters or None,
+                    continue_on_error=continue_on_error,
+                )
+                subtask_manifests.append(sub_manifest)
+                total_prompt_tokens += sub_manifest.total_prompt_tokens
+                total_completion_tokens += sub_manifest.total_completion_tokens
+                total_cost_usd += sub_manifest.total_cost_usd
+                if on_progress is not None:
+                    completed_offset += sub_count
+                    pt_offset = total_prompt_tokens
+                    ct_offset = total_completion_tokens
+                    cost_offset = total_cost_usd
+                sub_samples_file = sub_dir / "samples.jsonl"
+                if sub_samples_file.is_file():
+                    for line in sub_samples_file.read_text(encoding="utf-8").splitlines():
+                        if line.strip():
+                            all_scored.append(ScoredSample.model_validate_json(line))
+        except CostBudgetExceededError as exc:
+            run_state.update_run_status(
+                run_id,
+                status="budget_exceeded",
+                completed_samples=len(all_scored),
+                spent_usd=max(total_cost_usd, cost_guard.spent_usd),
+                error=redact_secrets(str(exc)),
             )
-            subtask_manifests.append(sub_manifest)
-            total_prompt_tokens += sub_manifest.total_prompt_tokens
-            total_completion_tokens += sub_manifest.total_completion_tokens
-            total_cost_usd += sub_manifest.total_cost_usd
-            if on_progress is not None:
-                completed_offset += sub_count
-                pt_offset = total_prompt_tokens
-                ct_offset = total_completion_tokens
-                cost_offset = total_cost_usd
-            sub_samples_file = sub_dir / "samples.jsonl"
-            if sub_samples_file.is_file():
-                for line in sub_samples_file.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
-                        all_scored.append(ScoredSample.model_validate_json(line))
+            raise
+        except Exception as exc:
+            run_state.update_run_status(
+                run_id,
+                status="failed",
+                completed_samples=len(all_scored),
+                spent_usd=max(total_cost_usd, cost_guard.spent_usd),
+                error=redact_secrets(str(exc)),
+            )
+            raise
 
         # Roll up every metric present across subtasks (never silently drop heterogeneous keys)
         all_metric_names: list[str] = []
@@ -953,6 +1191,17 @@ def run_evaluation(
             trust_remote_code=config.trust_remote_code,
             plugins=plugins,
             max_cost_usd=config.limits.max_cost_usd,
+            model_id=gw.model_id,
+            base_url=eff_base_url,
+            judge_model=judge_model,
+            judge_base_url=judge_base_url,
+            fallback_judge_model=fallback_judge_model,
+            concurrency=config.concurrency,
+            repeats=repeats,
+            reasoning_effort=eff_reasoning_effort,
+            enable_thinking=config.enable_thinking,
+            think_end_token=config.think_end_token,
+            filters=cleaned_filters or None,
         )
         group_manifest = ReceiptManifest(
             harness_version=__version__,
@@ -974,14 +1223,22 @@ def run_evaluation(
             seeds=config.seeds.model_dump(),
             redacted_config={
                 **config.model_dump(mode="json"),
+                **run_state_cfg,
                 "dtype": config.dtype,
                 "quantization": config.quantization,
                 "batch_size": config.batch_size,
                 "reproduce_command": repro_cmd,
             },
             metrics=group_metrics,
+            parent_run_id=group_parent_run_id,
         )
         signed_group = _write_receipt_bundle(output_dir, group_manifest, all_scored)
+        run_state.update_run_status(
+            run_id,
+            status="completed",
+            completed_samples=len(all_scored),
+            spent_usd=signed_group.total_cost_usd,
+        )
         _emit_progress(
             on_progress,
             {
@@ -994,6 +1251,43 @@ def run_evaluation(
             },
         )
         return signed_group
+
+    preserved_by_id: dict[str, ScoredSample] | None = None
+    olmes_preserved_by_fmt: dict[str, dict[str, ScoredSample]] | None = None
+    bypass_cache_ids: set[str] = set()
+    parent_run_id: str | None = None
+
+    if resume_from is not None:
+        resume_ctx = load_resume_samples(resume_from, run_state=run_state)
+        preserved_by_id = resume_ctx.completed_by_id
+        olmes_preserved_by_fmt = resume_ctx.olmes_completed_by_fmt
+        parent_run_id = resume_ctx.parent_run_id
+    elif rerun_failed_from is not None:
+        primary_metric = spec.metrics[0] if spec.metrics else None
+        rerun_ctx = load_rerun_failed_context(
+            rerun_failed_from,
+            run_state=run_state,
+            failed_mode=failed_mode,
+            expect_judge=(judge is not None),
+            primary_metric=primary_metric,
+        )
+        preserved_by_id = rerun_ctx.preserved_by_id
+        olmes_preserved_by_fmt = rerun_ctx.olmes_preserved_by_fmt
+        bypass_cache_ids = set(rerun_ctx.failed_ids)
+        parent_run_id = rerun_ctx.orig_manifest.run_id
+
+    run_state.upsert_run(
+        run_id=run_id,
+        output_dir=output_dir,
+        task_path=task_path,
+        task_sha256=task_sha256,
+        status="running",
+        config_json=run_state_cfg,
+        total_samples=len(samples),
+        completed_samples=0,
+        spent_usd=0.0,
+        parent_run_id=parent_run_id,
+    )
 
     # Optional Tier 3 custom Solver
     custom_solver: Any = None
@@ -1013,7 +1307,6 @@ def run_evaluation(
             seed=config.seeds.fewshot_seed,
         )
 
-    repeats = max(1, int(spec.generation_kwargs.get("repeats", 1)))
     need_pmi = "acc_mutual_info" in spec.metrics
     strict_budget = config.limits.max_cost_usd is not None
     olmes_enabled = (
@@ -1053,7 +1346,7 @@ def run_evaluation(
         },
     )
     current_idx = 0
-    budget_emitted = False
+    exec_handles_errors = False
 
     try:
         if olmes_enabled and spec.olmes is not None:
@@ -1063,115 +1356,45 @@ def run_evaluation(
             if not olmes_formats:
                 olmes_formats = ["cloze", "mcf"]
 
-            scored_by_fmt: dict[str, list[ScoredSample]] = {fk: [] for fk in olmes_formats}
-            for idx, sample in enumerate(samples):
-                current_idx = idx
-                base_prompt = _build_base_prompt(idx, sample)
-                if not sample.choices:
-                    continue
-                bundles = build_olmes_dual_prompts(
-                    base_prompt,
-                    sample.choices,
-                    labels=spec.olmes_option_labels,
-                )
-                for fk in olmes_formats:
-                    bundle = bundles[fk]
-                    prompt_hash = _sha256_text(bundle.context)
-                    cond_reqs: list[EvalRequest] = []
-                    for c_idx, cont in enumerate(bundle.continuations):
-                        ctx_clean, cont_clean = transfer_trailing_whitespace(bundle.context, cont)
-                        cond_reqs.append(
-                            EvalRequest(
-                                request_id=f"{sample.sample_id}-{fk}-c{c_idx}",
-                                sample_id=sample.sample_id,
-                                task_name=spec.name,
-                                output_type=OutputType.LOGLIKELIHOOD,
-                                context=ctx_clean,
-                                continuation=cont_clean,
-                                generation_kwargs=dict(spec.generation_kwargs),
-                                do_sample=effective_do_sample,
-                                prompt_hash=prompt_hash,
-                            )
-                        )
-                    cond_resps, pt, ct, cost = _dispatch_cached_requests(
-                        cond_reqs,
-                        gw=gw,
-                        task_sha256=task_sha256,
-                        use_cache=config.use_cache,
-                        effective_do_sample=effective_do_sample,
-                        wal=wal,
-                        sqlite_store=sqlite_store,
-                        wal_cache=wal_cache,
-                        enable_thinking=config.enable_thinking,
-                        think_end_token=config.think_end_token,
-                        dtype=config.dtype,
-                        quantization=config.quantization,
-                        strict_budget=strict_budget,
-                    )
-                    total_prompt_tokens += pt
-                    total_completion_tokens += ct
-                    total_cost_usd += cost
-
-                    uncond_lls: list[float] | None = None
-                    if need_pmi:
-                        uncond_reqs = _build_unconditional_requests(
-                            sample.sample_id,
-                            spec.name,
-                            bundle.continuations,
-                            prefix_tag=f"{fk}-",
-                            generation_kwargs=spec.generation_kwargs,
-                            do_sample=effective_do_sample,
-                        )
-                        uncond_resps, upt, uct, ucost = _dispatch_cached_requests(
-                            uncond_reqs,
-                            gw=gw,
-                            task_sha256=task_sha256,
-                            use_cache=config.use_cache,
-                            effective_do_sample=effective_do_sample,
-                            wal=wal,
-                            sqlite_store=sqlite_store,
-                            wal_cache=wal_cache,
-                            enable_thinking=config.enable_thinking,
-                            think_end_token=config.think_end_token,
-                            dtype=config.dtype,
-                            quantization=config.quantization,
-                            strict_budget=strict_budget,
-                        )
-                        total_prompt_tokens += upt
-                        total_completion_tokens += uct
-                        total_cost_usd += ucost
-                        uncond_lls = [
-                            r.loglikelihood if r.loglikelihood is not None else 0.0
-                            for r in uncond_resps
-                        ]
-
-                    scored_by_fmt[fk].append(
-                        _score_sample(
-                            spec,
-                            sample,
-                            cond_resps,
-                            enable_thinking=config.enable_thinking,
-                            think_end_token=config.think_end_token,
-                            continuations=bundle.continuations,
-                            uncond_lls=uncond_lls,
-                            judge=judge,
-                        )
-                    )
-                primary_fmt = olmes_formats[0]
-                if scored_by_fmt[primary_fmt]:
-                    _emit_progress(
-                        on_progress,
-                        {
-                            "event": "sample_scored",
-                            "run_id": run_id,
-                            "index": idx,
-                            "total": total_samples,
-                            "sample": scored_by_fmt[primary_fmt][-1].model_dump(mode="json"),
-                            "spent_usd": total_cost_usd,
-                            "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": total_completion_tokens,
-                        },
-                    )
+            exec_handles_errors = True
+            olmes_out = execute_olmes_bounded(
+                samples,
+                spec=spec,
+                olmes_formats=olmes_formats,
+                build_base_prompt_fn=_build_base_prompt,
+                build_uncond_fn=_build_unconditional_requests,
+                eff_gen_kwargs=eff_gen_kwargs,
+                need_pmi=need_pmi,
+                gw=gw,
+                task_sha256=task_sha256,
+                run_id=run_id,
+                output_dir=output_dir,
+                concurrency=config.concurrency,
+                use_cache=config.use_cache,
+                effective_do_sample=effective_do_sample,
+                wal=wal,
+                sqlite_store=sqlite_store,
+                wal_cache=wal_cache,
+                run_state=run_state,
+                cost_guard=cost_guard,
+                enable_thinking=config.enable_thinking,
+                think_end_token=config.think_end_token,
+                dtype=config.dtype,
+                quantization=config.quantization,
+                judge=judge,
+                olmes_preserved_by_fmt=olmes_preserved_by_fmt,
+                bypass_cache_sample_ids=bypass_cache_ids,
+                continue_on_error=continue_on_error,
+                on_progress=on_progress,
+                score_sample_fn=_score_sample,
+                emit_progress_fn=_emit_progress,
+                apply_thinking_strip_fn=_apply_thinking_strip,
+            )
+            exec_handles_errors = False
+            scored_by_fmt = olmes_out.scored_by_fmt
+            total_prompt_tokens += olmes_out.total_prompt_tokens
+            total_completion_tokens += olmes_out.total_completion_tokens
+            total_cost_usd += olmes_out.total_cost_usd
 
             format_metrics: dict[str, dict[str, MetricSummary]] = {
                 fk: _aggregate_scored_samples(
@@ -1217,7 +1440,7 @@ def run_evaluation(
                 for m_key, m_summary in format_metrics[fk].items():
                     metrics[f"{m_key}_{fk}"] = m_summary
         else:
-            sample_plans: list[tuple[Sample, list[EvalRequest], list[EvalRequest]]] = []
+            sample_plans: list[tuple[int, Sample, list[EvalRequest], list[EvalRequest]]] = []
             for idx, sample in enumerate(samples):
                 uncond_reqs_std: list[EvalRequest] = []
                 if custom_solver is not None and hasattr(custom_solver, "build_request"):
@@ -1240,7 +1463,7 @@ def run_evaluation(
                                     output_type=OutputType.LOGLIKELIHOOD,
                                     context=ctx_clean,
                                     continuation=cont_clean,
-                                    generation_kwargs=dict(spec.generation_kwargs),
+                                    generation_kwargs=dict(eff_gen_kwargs),
                                     do_sample=effective_do_sample,
                                     prompt_hash=prompt_hash,
                                 )
@@ -1251,7 +1474,7 @@ def run_evaluation(
                                 spec.name,
                                 sample.choices,
                                 prefix_tag="",
-                                generation_kwargs=spec.generation_kwargs,
+                                generation_kwargs=eff_gen_kwargs,
                                 do_sample=effective_do_sample,
                             )
                     elif spec.output_type == OutputType.CHAT:
@@ -1268,7 +1491,7 @@ def run_evaluation(
                                 output_type=OutputType.CHAT,
                                 context=prompt_text,
                                 messages=msgs,
-                                generation_kwargs=dict(spec.generation_kwargs),
+                                generation_kwargs=dict(eff_gen_kwargs),
                                 do_sample=effective_do_sample,
                                 repeats=repeats,
                                 prompt_hash=prompt_hash,
@@ -1287,90 +1510,63 @@ def run_evaluation(
                                 task_name=spec.name,
                                 output_type=spec.output_type,
                                 context=prompt_text,
-                                generation_kwargs=dict(spec.generation_kwargs),
+                                generation_kwargs=dict(eff_gen_kwargs),
                                 do_sample=effective_do_sample,
                                 repeats=repeats,
                                 prompt_hash=prompt_hash,
                             )
                             for r in range(repeats)
                         ]
-                sample_plans.append((sample, requests, uncond_reqs_std))
+                sample_plans.append((idx, sample, requests, uncond_reqs_std))
 
+            use_fast_batch = (
+                config.concurrency == 1
+                and on_progress is None
+                and not strict_budget
+                and resume_from is None
+                and rerun_failed_from is None
+                and not continue_on_error
+            )
             scored_samples = []
-            if strict_budget or on_progress is not None:
-                for idx, (sample, requests, uncond_reqs_std) in enumerate(sample_plans):
-                    current_idx = idx
-                    sample_responses, pt, ct, cost = _dispatch_cached_requests(
-                        requests,
-                        gw=gw,
-                        task_sha256=task_sha256,
-                        use_cache=config.use_cache,
-                        effective_do_sample=effective_do_sample,
-                        wal=wal,
-                        sqlite_store=sqlite_store,
-                        wal_cache=wal_cache,
-                        enable_thinking=config.enable_thinking,
-                        think_end_token=config.think_end_token,
-                        dtype=config.dtype,
-                        quantization=config.quantization,
-                        strict_budget=strict_budget,
-                    )
-                    total_prompt_tokens += pt
-                    total_completion_tokens += ct
-                    total_cost_usd += cost
-
-                    uncond_lls_std: list[float] | None = None
-                    if uncond_reqs_std:
-                        uncond_resps, upt, uct, ucost = _dispatch_cached_requests(
-                            uncond_reqs_std,
-                            gw=gw,
-                            task_sha256=task_sha256,
-                            use_cache=config.use_cache,
-                            effective_do_sample=effective_do_sample,
-                            wal=wal,
-                            sqlite_store=sqlite_store,
-                            wal_cache=wal_cache,
-                            enable_thinking=config.enable_thinking,
-                            think_end_token=config.think_end_token,
-                            dtype=config.dtype,
-                            quantization=config.quantization,
-                            strict_budget=strict_budget,
-                        )
-                        total_prompt_tokens += upt
-                        total_completion_tokens += uct
-                        total_cost_usd += ucost
-                        uncond_lls_std = [
-                            r.loglikelihood if r.loglikelihood is not None else 0.0
-                            for r in uncond_resps
-                        ]
-
-                    scored = _score_sample(
-                        spec,
-                        sample,
-                        sample_responses,
-                        enable_thinking=config.enable_thinking,
-                        think_end_token=config.think_end_token,
-                        uncond_lls=uncond_lls_std,
-                        judge=judge,
-                    )
-                    scored_samples.append(scored)
-                    _emit_progress(
-                        on_progress,
-                        {
-                            "event": "sample_scored",
-                            "run_id": run_id,
-                            "index": idx,
-                            "total": total_samples,
-                            "sample": scored.model_dump(mode="json"),
-                            "spent_usd": total_cost_usd,
-                            "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": total_completion_tokens,
-                        },
-                    )
+            if not use_fast_batch:
+                exec_handles_errors = True
+                exec_out = execute_samples_bounded(
+                    sample_plans,
+                    spec=spec,
+                    gw=gw,
+                    task_sha256=task_sha256,
+                    run_id=run_id,
+                    output_dir=output_dir,
+                    concurrency=config.concurrency,
+                    use_cache=config.use_cache,
+                    effective_do_sample=effective_do_sample,
+                    wal=wal,
+                    sqlite_store=sqlite_store,
+                    wal_cache=wal_cache,
+                    run_state=run_state,
+                    cost_guard=cost_guard,
+                    enable_thinking=config.enable_thinking,
+                    think_end_token=config.think_end_token,
+                    dtype=config.dtype,
+                    quantization=config.quantization,
+                    judge=judge,
+                    preserved_by_id=preserved_by_id,
+                    bypass_cache_sample_ids=bypass_cache_ids,
+                    continue_on_error=continue_on_error,
+                    on_progress=on_progress,
+                    score_sample_fn=_score_sample,
+                    emit_progress_fn=_emit_progress,
+                    apply_thinking_strip_fn=_apply_thinking_strip,
+                )
+                exec_handles_errors = False
+                scored_samples = exec_out.scored_samples
+                total_prompt_tokens += exec_out.total_prompt_tokens
+                total_completion_tokens += exec_out.total_completion_tokens
+                total_cost_usd += exec_out.total_cost_usd
             else:
                 flat_main: list[EvalRequest] = []
                 flat_uncond: list[EvalRequest] = []
-                for _, reqs, ureqs in sample_plans:
+                for _, _, reqs, ureqs in sample_plans:
                     flat_main.extend(reqs)
                     flat_uncond.extend(ureqs)
 
@@ -1416,7 +1612,7 @@ def run_evaluation(
 
                 main_pos = 0
                 uncond_pos = 0
-                for sample, reqs, ureqs in sample_plans:
+                for _, sample, reqs, ureqs in sample_plans:
                     n_main = len(reqs)
                     s_resps = all_main_resps[main_pos : main_pos + n_main]
                     main_pos += n_main
@@ -1448,8 +1644,15 @@ def run_evaluation(
                 bootstrap_seed=config.seeds.bootstrap_seed,
             )
     except CostBudgetExceededError as exc:
-        if not budget_emitted:
-            budget_emitted = True
+        if not exec_handles_errors:
+            spent = max(total_cost_usd, cost_guard.spent_usd)
+            run_state.update_run_status(
+                run_id,
+                status="budget_exceeded",
+                completed_samples=current_idx,
+                spent_usd=spent,
+                error=redact_secrets(str(exc)),
+            )
             _emit_progress(
                 on_progress,
                 {
@@ -1458,10 +1661,20 @@ def run_evaluation(
                     "task_name": spec.name,
                     "index": current_idx,
                     "total": total_samples,
-                    "spent_usd": max(total_cost_usd, cost_guard.spent_usd),
+                    "spent_usd": spent,
                     "max_cost_usd": config.limits.max_cost_usd,
                     "error": redact_secrets(str(exc)),
                 },
+            )
+        raise
+    except Exception as exc:
+        if not exec_handles_errors:
+            run_state.update_run_status(
+                run_id,
+                status="failed",
+                completed_samples=current_idx,
+                spent_usd=max(total_cost_usd, cost_guard.spent_usd),
+                error=redact_secrets(str(exc)),
             )
         raise
 
@@ -1474,7 +1687,22 @@ def run_evaluation(
         trust_remote_code=config.trust_remote_code,
         plugins=plugins,
         max_cost_usd=config.limits.max_cost_usd,
+        model_id=gw.model_id,
+        base_url=eff_base_url,
+        judge_model=judge_model,
+        judge_base_url=judge_base_url,
+        fallback_judge_model=fallback_judge_model,
+        concurrency=config.concurrency,
+        repeats=repeats,
+        reasoning_effort=eff_reasoning_effort,
+        enable_thinking=config.enable_thinking,
+        think_end_token=config.think_end_token,
+        filters=cleaned_filters or None,
     )
+
+    is_metric_rerun = rerun_failed_from is not None and failed_mode == "metric"
+    audit_flags = ["selection_biased_metric_rerun"] if is_metric_rerun else []
+    reportable = not is_metric_rerun
 
     manifest = ReceiptManifest(
         harness_version=__version__,
@@ -1498,17 +1726,27 @@ def run_evaluation(
         seeds=config.seeds.model_dump(),
         redacted_config={
             **config.model_dump(mode="json"),
+            **run_state_cfg,
             "dtype": config.dtype,
             "quantization": config.quantization,
             "batch_size": config.batch_size,
-            "generation_kwargs": dict(spec.generation_kwargs),
+            "generation_kwargs": eff_gen_kwargs,
             "task_limits": spec.metadata.get("limits"),
             **extra_olmes_meta,
             "reproduce_command": repro_cmd,
         },
         metrics=metrics,
+        parent_run_id=parent_run_id,
+        audit_flags=audit_flags,
+        reportable=reportable,
     )
     signed_manifest = _write_receipt_bundle(output_dir, manifest, scored_samples)
+    run_state.update_run_status(
+        run_id,
+        status="completed",
+        completed_samples=len(scored_samples),
+        spent_usd=signed_manifest.total_cost_usd,
+    )
     _emit_progress(
         on_progress,
         {
@@ -1530,6 +1768,7 @@ def rescore_receipt(
     task_path: Path | None = None,
     trust_remote_code: bool = False,
     judge: LLMJudge | None = None,
+    filter_names: Sequence[str] | None = None,
 ) -> ReceiptManifest:
     """Re-score saved raw responses 100% offline without invoking any inference gateway."""
     manifest_path = receipt_dir / "manifest.json"
@@ -1547,15 +1786,34 @@ def rescore_receipt(
         raise ValueError(f"Receipt samples.jsonl is empty: {samples_path}")
     orig_samples = [ScoredSample.model_validate_json(line) for line in raw_lines]
 
+    raw_saved_fe = orig_manifest.redacted_config.get("filter_ensembles")
+    saved_fe: list[FilterEnsembleSpec] = (
+        [FilterEnsembleSpec.model_validate(fe) for fe in raw_saved_fe]
+        if isinstance(raw_saved_fe, list)
+        else []
+    )
     if task_path is not None:
         spec = load_task_spec(task_path, trust_remote_code=trust_remote_code)
     elif orig_manifest.task_path and Path(orig_manifest.task_path).is_file():
         spec = load_task_spec(Path(orig_manifest.task_path), trust_remote_code=trust_remote_code)
+        if saved_fe and (not spec.filter_ensembles or orig_manifest.redacted_config.get("filters")):
+            spec = spec.model_copy(update={"filter_ensembles": saved_fe})
     else:
         spec = TaskSpec(
             name=orig_manifest.task_name,
             metrics=list(orig_manifest.metrics.keys()) or ["exact_match"],
+            filter_ensembles=saved_fe,
         )
+
+    cleaned_filters = validate_filter_names(filter_names) if filter_names else []
+    if cleaned_filters:
+        spec = spec.model_copy(
+            update={"filter_ensembles": compose_filter_ensembles(cleaned_filters)}
+        )
+
+    enable_thinking = bool(orig_manifest.redacted_config.get("enable_thinking", False))
+    raw_tet = orig_manifest.redacted_config.get("think_end_token")
+    think_end_token = str(raw_tet) if isinstance(raw_tet, str) and raw_tet else None
 
     rescored: list[ScoredSample] = []
     for rec in orig_samples:
@@ -1571,6 +1829,8 @@ def rescore_receipt(
                 spec,
                 sample_stub,
                 rec.raw_responses,
+                enable_thinking=enable_thinking,
+                think_end_token=think_end_token,
                 continuations=rec.choices if rec.choices else None,
                 uncond_lls=rec.uncond_loglikelihoods,
                 judge=judge,
@@ -1586,11 +1846,22 @@ def rescore_receipt(
         bootstrap_iters=boot_iters,
         bootstrap_seed=boot_seed,
     )
+    diff = compute_metric_coverage_diff(orig_manifest.metrics, new_metrics)
+    updated_redacted_cfg: dict[str, Any] = {
+        **orig_manifest.redacted_config,
+        "filter_ensembles": [fe.model_dump(mode="json") for fe in spec.filter_ensembles],
+        "metric_diff": diff.model_dump(mode="json"),
+    }
+    if filter_names is not None:
+        updated_redacted_cfg["filters"] = cleaned_filters
+
     new_manifest = orig_manifest.model_copy(
         update={
             "run_id": f"{orig_manifest.run_id}-rescored",
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "metrics": new_metrics,
+            "metric_diff": diff,
+            "redacted_config": updated_redacted_cfg,
         }
     )
     target_dir = output_dir if output_dir is not None else receipt_dir

@@ -601,6 +601,7 @@ def test_t4_06_e2e_receipt_vault_tamper_audit_and_reproduce_command_parity(
     app = server_mod.create_app(**kwargs)
 
     with testclient_mod.TestClient(app) as sc:
+        sc.headers["X-Eval-Studio-Token"] = app.state.session_token
         launch = sc.post(
             "/api/runs",
             json={

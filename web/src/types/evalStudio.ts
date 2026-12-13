@@ -465,6 +465,7 @@ export interface RunLaunchRequest {
   fallback_judge_model?: string;
   limit?: number | null;
   repeats?: number;
+  concurrency?: number;
   olmes_enabled?: boolean;
   enable_thinking?: boolean;
   think_end_token?: string | null;
@@ -473,6 +474,12 @@ export interface RunLaunchRequest {
   bootstrap_iters?: number;
   max_cost_usd?: number | null;
   trust_remote_code?: boolean;
+  filters?: string[];
+  reasoning_effort?: string | null;
+  resume_from?: string | null;
+  rerun_failed_from?: string | null;
+  failed_mode?: "errors" | "metric";
+  continue_on_error?: boolean;
   pricing_override?: PricingOverride | null;
 }
 
@@ -514,6 +521,188 @@ export interface RunStatusResponse {
   manifest?: ReceiptManifest | null;
   error?: string | null;
 }
+
+export interface RunHistoryItem {
+  run_id: string;
+  output_dir: string;
+  task_path: string;
+  status: string;
+  total_samples: number;
+  completed_samples: number;
+  spent_usd: number;
+  max_cost_usd: number | null;
+  parent_run_id?: string | null;
+  error?: string | null;
+  created_at_utc: string;
+  updated_at_utc: string;
+  resumable: boolean;
+}
+
+export interface RunsListResponse {
+  runs: RunHistoryItem[];
+}
+
+export interface RerunFailedRequest {
+  failed_mode?: "errors" | "metric";
+  concurrency?: number;
+  max_cost_usd?: number | null;
+  model_backend?: string;
+  model_id?: string;
+  base_url?: string;
+  judge_model?: string;
+  judge_base_url?: string;
+  fallback_judge_model?: string;
+  enable_thinking?: boolean;
+  think_end_token?: string | null;
+}
+
+export interface QuickComparePromptItem {
+  sample_id?: string;
+  prompt: string;
+  reference_answer?: string | null;
+}
+
+export interface QuickCompareTargetSpec {
+  label?: string;
+  model_backend: "mock" | "http-byok" | (string & {});
+  model_id: string;
+  base_url?: string;
+  provider?: string;
+  enable_thinking?: boolean;
+  think_end_token?: string | null;
+  pricing_override?: PricingOverride | null;
+}
+
+export interface QuickCompareRequest {
+  prompts: QuickComparePromptItem[];
+  targets: QuickCompareTargetSpec[];
+  filters?: string[];
+  metrics?: string[];
+  judge_model?: string;
+  judge_base_url?: string;
+  fallback_judge_model?: string;
+  max_cost_usd?: number | null;
+  concurrency?: number;
+}
+
+export interface QuickCompareTargetEstimate {
+  target_index: number;
+  model_id: string;
+  backend: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  estimated_usd: number;
+}
+
+export interface QuickCompareEstimateResponse {
+  n_prompts: number;
+  n_targets: number;
+  per_target: QuickCompareTargetEstimate[];
+  target_usd: number;
+  judge_usd: number;
+  total_usd: number;
+  exceeds_max_cost: boolean;
+}
+
+export interface QuickCompareLaunchResponse {
+  compare_id: string;
+  status: RunStatus;
+  n_prompts: number;
+  n_targets: number;
+}
+
+export interface QuickCompareCellResult {
+  sample_id: string;
+  target_index: number;
+  model_id: string;
+  backend: string;
+  response_text: string;
+  filtered_text: string;
+  reasoning_trace?: string | null;
+  thinking_truncated: boolean;
+  latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cost_usd: number;
+  metrics: Record<string, number>;
+  error?: string | null;
+}
+
+export interface QuickCompareStatusResponse {
+  compare_id: string;
+  status: RunStatus;
+  prompts: QuickComparePromptItem[];
+  targets: QuickCompareTargetSpec[];
+  cells: QuickCompareCellResult[];
+  spent_usd: number;
+  max_cost_usd: number | null;
+  saved_receipt_ids: string[];
+  error?: string | null;
+}
+
+export interface QuickCompareSaveReceiptsResponse {
+  compare_id: string;
+  receipt_ids: string[];
+  verified: boolean[];
+}
+
+export interface QuickCompareSaveTaskRequest {
+  filename: string;
+  task_name?: string;
+  filters?: string[];
+  metrics?: string[];
+}
+
+export interface QuickCompareSaveTaskResponse {
+  task_path: string;
+  dataset_path: string;
+  task_name: string;
+}
+
+export interface QuickCompareStartedEvent {
+  event: "qc_started";
+  compare_id: string;
+  n_prompts: number;
+  n_targets: number;
+  total_cells: number;
+}
+
+export interface QuickCompareCellCompletedEvent {
+  event: "qc_cell_completed";
+  compare_id: string;
+  cell: QuickCompareCellResult;
+  spent_usd: number;
+  completed_cells: number;
+  total_cells: number;
+}
+
+export interface QuickCompareCompletedEvent {
+  event: "completed";
+  compare_id: string;
+  spent_usd: number;
+  total_cells: number;
+}
+
+export interface QuickCompareBudgetExceededEvent {
+  event: "budget_exceeded";
+  compare_id: string;
+  spent_usd: number;
+  max_cost_usd: number | null;
+  error: string;
+}
+
+export interface QuickCompareErrorEvent {
+  event: "error";
+  compare_id?: string;
+  error: string;
+}
+
+export type QuickCompareSseEvent =
+  | QuickCompareStartedEvent
+  | QuickCompareCellCompletedEvent
+  | QuickCompareCompletedEvent
+  | QuickCompareBudgetExceededEvent
+  | QuickCompareErrorEvent;
 
 export interface RunStartedEvent {
   event: "run_started";
@@ -591,6 +780,21 @@ export interface MetricSummary {
   ci_high?: number;
 }
 
+export interface MetricDelta {
+  metric: string;
+  previous_value: number;
+  new_value: number;
+  delta: number;
+}
+
+export interface MetricCoverageDiff {
+  retained: string[];
+  added: string[];
+  omitted: string[];
+  deltas: MetricDelta[];
+  warning?: string | null;
+}
+
 export interface ReceiptManifest {
   schema_version: string;
   harness_version: string;
@@ -614,6 +818,10 @@ export interface ReceiptManifest {
   seeds: Record<string, number>;
   redacted_config: Record<string, unknown>;
   metrics: Record<string, MetricSummary>;
+  parent_run_id?: string | null;
+  metric_diff?: MetricCoverageDiff | null;
+  audit_flags?: string[];
+  reportable?: boolean;
   manifest_sha256: string;
 }
 
@@ -633,6 +841,8 @@ export interface ReceiptListItem {
   manifest_sha256: string;
   source_paper_path?: string | null;
   source_paper_sha256?: string | null;
+  audit_flags?: string[];
+  reportable?: boolean;
   verified?: boolean | null;
 }
 
@@ -663,6 +873,7 @@ export interface RescoreRequest {
   judge_base_url?: string;
   fallback_judge_model?: string;
   filter_ensembles?: FilterEnsembleSpec[];
+  filters?: string[];
   metrics?: string[];
   output_name?: string;
 }
@@ -671,6 +882,7 @@ export interface RescoreResponse {
   receipt_id: string;
   path: string;
   manifest: ReceiptManifest;
+  metric_diff?: MetricCoverageDiff | null;
 }
 
 export interface NoiseFloorRequest {
@@ -714,6 +926,8 @@ export interface CompareRunSummary {
   total_completion_tokens: number;
   mean_latency_ms?: number | null;
   source_paper_path?: string | null;
+  audit_flags?: string[];
+  reportable?: boolean;
   metrics: Record<string, CompareMetricEntry>;
 }
 
@@ -770,4 +984,62 @@ export interface CompareResponse {
   runs: CompareRunSummary[];
   pairwise: PairwiseComparison[];
   category_breakdown: CategoryBreakdownEntry[];
+}
+
+export interface DiscoveredLocalModel {
+  id: string;
+  label: string;
+  provider: string;
+  base_url: string;
+  input_usd_per_1m: number;
+  output_usd_per_1m: number;
+}
+
+export interface DiscoveredLocalEndpoint {
+  provider: string;
+  name: string;
+  base_url: string;
+  reachable: boolean;
+  models: DiscoveredLocalModel[];
+  latency_ms?: number | null;
+}
+
+export interface LocalDiscoveryResponse {
+  endpoints: DiscoveredLocalEndpoint[];
+}
+
+export interface StarterTemplateItem {
+  id: string;
+  title: string;
+  description: string;
+  output_type: string;
+  metrics: string[];
+  filters: string[];
+  num_samples: number;
+}
+
+export interface StartersListResponse {
+  starters: StarterTemplateItem[];
+}
+
+export interface TaskImportRequest {
+  source: string;
+  config?: string | null;
+  split?: string;
+  limit?: number;
+  question_col?: string | null;
+  target_col?: string | null;
+  choices_col?: string | null;
+  task_name?: string | null;
+  filename?: string | null;
+}
+
+export interface TaskImportResponse {
+  task_name: string;
+  path: string;
+  dataset_path: string;
+  num_samples: number;
+  source: string;
+  output_type: string;
+  metrics: string[];
 }

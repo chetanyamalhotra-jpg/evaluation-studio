@@ -58,6 +58,9 @@ class EvalRunConfig(BaseModel):
     plugins: list[str] = Field(default_factory=list)
     limit: int | None = Field(default=None, gt=0)
     batch_size: int = Field(default=1, gt=0)
+    concurrency: int = Field(default=1, ge=1, le=64)
+    repeats: int = Field(default=1, ge=1, le=32)
+    reasoning_effort: str | None = None
     dtype: str | None = None
     quantization: str | None = None
     apply_chat_template: bool = False

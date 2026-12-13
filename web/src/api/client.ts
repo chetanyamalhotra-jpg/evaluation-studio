@@ -10,6 +10,7 @@ import type {
   DeleteKeyResponse,
   HealthResponse,
   KeyDeleteStorage,
+  LocalDiscoveryResponse,
   NoiseFloorRequest,
   NoiseFloorResponse,
   PaperCompileRequest,
@@ -18,16 +19,31 @@ import type {
   PaperLockResponse,
   PapersListResponse,
   PaperUploadResponse,
+  QuickCompareBudgetExceededEvent,
+  QuickCompareCellCompletedEvent,
+  QuickCompareCompletedEvent,
+  QuickCompareErrorEvent,
+  QuickCompareEstimateResponse,
+  QuickCompareLaunchResponse,
+  QuickCompareRequest,
+  QuickCompareSaveReceiptsResponse,
+  QuickCompareSaveTaskRequest,
+  QuickCompareSaveTaskResponse,
+  QuickCompareSseEvent,
+  QuickCompareStartedEvent,
+  QuickCompareStatusResponse,
   ReceiptDetailResponse,
   ReceiptSamplesResponse,
   ReceiptsListResponse,
   RegistriesResponse,
+  RerunFailedRequest,
   RescoreRequest,
   RescoreResponse,
   RunCompletedEvent,
   RunErrorEvent,
   RunLaunchRequest,
   RunLaunchResponse,
+  RunsListResponse,
   RunSseEvent,
   RunStartedEvent,
   RunStatusResponse,
@@ -37,8 +53,11 @@ import type {
   SaveTaskRequest,
   SaveTaskResponse,
   SecretRole,
+  StartersListResponse,
   SubtaskStartedEvent,
   TaskDetailResponse,
+  TaskImportRequest,
+  TaskImportResponse,
   TasksListResponse,
   TestConnectionRequest,
   TestConnectionResponse,
@@ -98,6 +117,15 @@ async function parseErrorDetail(res: Response): Promise<string> {
   }
 }
 
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+export function getSessionToken(): string | null {
+  if (typeof document === "undefined") return null;
+  const meta = document.querySelector('meta[name="eval-studio-token"]');
+  const token = meta?.getAttribute("content")?.trim() ?? "";
+  return token || null;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (!headers.has("Accept")) {
@@ -106,6 +134,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const body = init?.body;
   if (typeof body === "string" && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
+  }
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (MUTATING_METHODS.has(method) && !headers.has("X-Eval-Studio-Token")) {
+    const token = getSessionToken();
+    if (token) {
+      headers.set("X-Eval-Studio-Token", token);
+    }
   }
 
   const res = await fetch(path, {
@@ -277,6 +312,100 @@ export function subscribeRunEvents(
   return cleanup;
 }
 
+export interface QuickCompareEventHandlers {
+  onStarted?: (event: QuickCompareStartedEvent) => void;
+  onCellCompleted?: (event: QuickCompareCellCompletedEvent) => void;
+  onBudgetExceeded?: (event: QuickCompareBudgetExceededEvent) => void;
+  onCompleted?: (event: QuickCompareCompletedEvent) => void;
+  onError?: (err: { message: string; event?: QuickCompareErrorEvent }) => void;
+  onEvent?: (event: QuickCompareSseEvent) => void;
+}
+
+export function subscribeQuickCompareEvents(
+  compareId: string,
+  handlers: QuickCompareEventHandlers
+): () => void {
+  const url = `/api/runs/quick-compare/${encodeURIComponent(compareId)}/events`;
+  const source = new EventSource(url);
+  let closed = false;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    source.close();
+  };
+
+  const dispatchPayload = (rawData: string, explicitType?: QuickCompareSseEvent["event"]) => {
+    if (closed || !rawData) return;
+    try {
+      const parsed = JSON.parse(rawData) as Partial<QuickCompareSseEvent> & Record<string, unknown>;
+      const eventType = (parsed.event ?? explicitType) as QuickCompareSseEvent["event"] | undefined;
+      if (!eventType) return;
+      const normalized = { ...parsed, event: eventType } as QuickCompareSseEvent;
+      handlers.onEvent?.(normalized);
+
+      switch (normalized.event) {
+        case "qc_started":
+          handlers.onStarted?.(normalized);
+          break;
+        case "qc_cell_completed":
+          handlers.onCellCompleted?.(normalized);
+          break;
+        case "budget_exceeded":
+          handlers.onBudgetExceeded?.(normalized);
+          cleanup();
+          break;
+        case "completed":
+          handlers.onCompleted?.(normalized);
+          cleanup();
+          break;
+        case "error":
+          handlers.onError?.({
+            message: normalized.error || "Quick Compare stream reported an error.",
+            event: normalized,
+          });
+          cleanup();
+          break;
+      }
+    } catch (err) {
+      handlers.onError?.({
+        message: err instanceof Error ? err.message : "Failed to parse Quick Compare SSE payload.",
+      });
+    }
+  };
+
+  source.onmessage = (ev: MessageEvent<string>) => dispatchPayload(ev.data);
+
+  const namedEvents: ReadonlyArray<QuickCompareSseEvent["event"]> = [
+    "qc_started",
+    "qc_cell_completed",
+    "budget_exceeded",
+    "completed",
+    "error",
+  ];
+  for (const eventName of namedEvents) {
+    source.addEventListener(eventName, (ev: Event) => {
+      const msg = ev as MessageEvent<string>;
+      if (typeof msg.data === "string") {
+        dispatchPayload(msg.data, eventName);
+      }
+    });
+  }
+
+  source.onerror = () => {
+    if (closed) return;
+    if (source.readyState === EventSource.CLOSED) {
+      cleanup();
+      return;
+    }
+    handlers.onError?.({
+      message: "SSE connection interrupted while streaming Quick Compare telemetry.",
+    });
+  };
+
+  return cleanup;
+}
+
 export const api = {
   // Health
   getHealth: (signal?: AbortSignal) =>
@@ -381,6 +510,9 @@ export const api = {
     }),
 
   // Runs & SSE
+  listRuns: (signal?: AbortSignal) =>
+    request<RunsListResponse>("/api/runs", { signal }),
+
   estimateRun: (payload: RunLaunchRequest) =>
     request<CostEstimateResponse>("/api/runs/estimate", {
       method: "POST",
@@ -393,12 +525,53 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  resumeRun: (runId: string) =>
+    request<RunLaunchResponse>(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+    }),
+
   getRunStatus: (runId: string, signal?: AbortSignal) =>
     request<RunStatusResponse>(`/api/runs/${encodeURIComponent(runId)}`, {
       signal,
     }),
 
   subscribeRunEvents,
+
+  // Quick Compare Scratchpad
+  estimateQuickCompare: (payload: QuickCompareRequest) =>
+    request<QuickCompareEstimateResponse>("/api/runs/quick-compare/estimate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  launchQuickCompare: (payload: QuickCompareRequest) =>
+    request<QuickCompareLaunchResponse>("/api/runs/quick-compare", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getQuickCompareStatus: (compareId: string, signal?: AbortSignal) =>
+    request<QuickCompareStatusResponse>(
+      `/api/runs/quick-compare/${encodeURIComponent(compareId)}`,
+      { signal }
+    ),
+
+  saveQuickCompareReceipts: (compareId: string) =>
+    request<QuickCompareSaveReceiptsResponse>(
+      `/api/runs/quick-compare/${encodeURIComponent(compareId)}/save-receipts`,
+      { method: "POST" }
+    ),
+
+  saveQuickCompareTask: (compareId: string, payload: QuickCompareSaveTaskRequest) =>
+    request<QuickCompareSaveTaskResponse>(
+      `/api/runs/quick-compare/${encodeURIComponent(compareId)}/save-task`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  subscribeQuickCompareEvents,
 
   // Receipts & Analytics
   listReceipts: (signal?: AbortSignal) =>
@@ -412,13 +585,30 @@ export const api = {
 
   getReceiptSamples: (
     receiptId: string,
-    params?: { offset?: number; limit?: number; q?: string },
+    params?: {
+      offset?: number;
+      limit?: number;
+      q?: string;
+      status?: "all" | "passed" | "failed" | "truncated";
+    },
     signal?: AbortSignal
   ) =>
     request<ReceiptSamplesResponse>(
       withQuery(`/api/receipts/${encodeURIComponent(receiptId)}/samples`, params),
       { signal }
     ),
+
+  discoverLocalEndpoints: (signal?: AbortSignal) =>
+    request<LocalDiscoveryResponse>("/api/byok/discover-local", { signal }),
+
+  listStarterTemplates: (signal?: AbortSignal) =>
+    request<StartersListResponse>("/api/tasks/starters", { signal }),
+
+  importTask: (payload: TaskImportRequest) =>
+    request<TaskImportResponse>("/api/tasks/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   verifyReceipt: (receiptId: string) =>
     request<VerifyReceiptResponse>(
@@ -429,6 +619,15 @@ export const api = {
   rescoreReceipt: (receiptId: string, payload: RescoreRequest) =>
     request<RescoreResponse>(
       `/api/receipts/${encodeURIComponent(receiptId)}/rescore`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  rerunFailedReceipt: (receiptId: string, payload: RerunFailedRequest = {}) =>
+    request<RunLaunchResponse>(
+      `/api/receipts/${encodeURIComponent(receiptId)}/rerun-failed`,
       {
         method: "POST",
         body: JSON.stringify(payload),

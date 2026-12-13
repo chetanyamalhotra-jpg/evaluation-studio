@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from eval_studio.core.schema import OutputType, TrustTier
 from eval_studio.gateway.secrets import SecretRole
@@ -382,6 +382,7 @@ class RunLaunchRequest(BaseModel):
     fallback_judge_model: str | None = None
     limit: int | None = Field(default=None, ge=1)
     repeats: int = Field(default=1, ge=1, le=32)
+    concurrency: int = Field(default=1, ge=1, le=64)
     olmes_enabled: bool = False
     enable_thinking: bool = False
     think_end_token: str | None = None
@@ -390,6 +391,12 @@ class RunLaunchRequest(BaseModel):
     bootstrap_iters: int = Field(default=1000, ge=0, le=20000)
     max_cost_usd: float | None = Field(default=None, ge=0.0)
     trust_remote_code: bool = False
+    filters: list[str] = Field(default_factory=list)
+    reasoning_effort: str | None = None
+    resume_from: str | None = None
+    rerun_failed_from: str | None = None
+    failed_mode: Literal["errors", "metric"] = "errors"
+    continue_on_error: bool = False
     pricing_override: PricingOverride | None = None
 
 
@@ -431,6 +438,196 @@ class RunStatusResponse(BaseModel):
     error: str | None = None
 
 
+class RunHistoryItem(BaseModel):
+    """Persisted run summary surfaced from SQLite RunStateStore and active memory."""
+
+    run_id: str
+    output_dir: str
+    task_path: str
+    status: str
+    total_samples: int
+    completed_samples: int
+    spent_usd: float
+    max_cost_usd: float | None = None
+    parent_run_id: str | None = None
+    error: str | None = None
+    created_at_utc: str
+    updated_at_utc: str
+    resumable: bool = False
+
+
+class RunsListResponse(BaseModel):
+    """List of active and persisted evaluation runs."""
+
+    runs: list[RunHistoryItem]
+
+
+class RerunFailedRequest(BaseModel):
+    """Request to re-run only failed items from an existing receipt."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    failed_mode: Literal["errors", "metric"] = "errors"
+    concurrency: int = Field(default=1, ge=1, le=64)
+    max_cost_usd: float | None = Field(default=None, ge=0.0)
+    model_backend: str | None = None
+    model_id: str | None = None
+    base_url: str | None = None
+    judge_model: str | None = None
+    judge_base_url: str | None = None
+    fallback_judge_model: str | None = None
+    enable_thinking: bool | None = None
+    think_end_token: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Quick Compare Scratchpad (/api/runs/quick-compare*)
+# ---------------------------------------------------------------------------
+
+
+class QuickComparePromptItem(BaseModel):
+    """Single ad-hoc prompt row for Quick Compare."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    sample_id: str | None = None
+    prompt: str = Field(min_length=1)
+    reference_answer: str | None = None
+
+
+class QuickCompareTargetSpec(BaseModel):
+    """Target model/endpoint specification for Quick Compare."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    label: str | None = None
+    model_backend: str = "mock"
+    model_id: str = Field(min_length=1)
+    base_url: str | None = None
+    provider: str | None = None
+    enable_thinking: bool = False
+    think_end_token: str | None = "</think>"
+    pricing_override: PricingOverride | None = None
+
+    @model_validator(mode="after")
+    def _validate_thinking_delimiter(self) -> QuickCompareTargetSpec:
+        if self.enable_thinking and not (
+            self.think_end_token and self.think_end_token.strip()
+        ):
+            raise ValueError(
+                "enable_thinking=True requires a non-empty think_end_token delimiter."
+            )
+        return self
+
+
+class QuickCompareRequest(BaseModel):
+    """Request to estimate or launch an ad-hoc Quick Compare scratchpad run."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    prompts: list[QuickComparePromptItem] = Field(min_length=1, max_length=10)
+    targets: list[QuickCompareTargetSpec] = Field(min_length=2, max_length=3)
+    filters: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(default_factory=lambda: ["exact_match"])
+    judge_model: str | None = None
+    judge_base_url: str | None = None
+    fallback_judge_model: str | None = None
+    max_cost_usd: float | None = Field(default=1.0, ge=0.0)
+    concurrency: int = Field(default=1, ge=1, le=16)
+
+
+class QuickCompareTargetEstimate(BaseModel):
+    """Per-target pre-flight token and USD estimate."""
+
+    target_index: int
+    model_id: str
+    backend: str
+    prompt_tokens: int
+    completion_tokens: int
+    estimated_usd: float
+
+
+class QuickCompareEstimateResponse(BaseModel):
+    """Pre-flight cost estimate across all Quick Compare targets and optional judge."""
+
+    n_prompts: int
+    n_targets: int
+    per_target: list[QuickCompareTargetEstimate]
+    target_usd: float
+    judge_usd: float
+    total_usd: float
+    exceeds_max_cost: bool
+
+
+class QuickCompareLaunchResponse(BaseModel):
+    """Initial response when Quick Compare is started."""
+
+    compare_id: str
+    status: RunStatusLiteral
+    n_prompts: int
+    n_targets: int
+
+
+class QuickCompareCellResult(BaseModel):
+    """Single `(sample_id, target_index)` output cell in Quick Compare."""
+
+    sample_id: str
+    target_index: int
+    model_id: str
+    backend: str
+    response_text: str
+    filtered_text: str
+    reasoning_trace: str | None = None
+    thinking_truncated: bool = False
+    latency_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float = 0.0
+    metrics: dict[str, float] = Field(default_factory=dict)
+    error: str | None = None
+
+
+class QuickCompareStatusResponse(BaseModel):
+    """Snapshot of a Quick Compare session, cells, and saved receipts."""
+
+    compare_id: str
+    status: RunStatusLiteral
+    prompts: list[QuickComparePromptItem]
+    targets: list[QuickCompareTargetSpec]
+    cells: list[QuickCompareCellResult]
+    spent_usd: float
+    max_cost_usd: float | None = None
+    saved_receipt_ids: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class QuickCompareSaveReceiptsResponse(BaseModel):
+    """Verified receipts saved from a Quick Compare run."""
+
+    compare_id: str
+    receipt_ids: list[str]
+    verified: list[bool]
+
+
+class QuickCompareSaveTaskRequest(BaseModel):
+    """Request to export Quick Compare prompts as a Tier 1 BYOT task."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(min_length=1)
+    task_name: str | None = None
+    filters: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(default_factory=lambda: ["exact_match"])
+
+
+class QuickCompareSaveTaskResponse(BaseModel):
+    """Saved Tier 1 dataset and task YAML paths from Quick Compare."""
+
+    task_path: str
+    dataset_path: str
+    task_name: str
+
+
 # ---------------------------------------------------------------------------
 # Receipts & Analytics (/api/receipts/*)
 # ---------------------------------------------------------------------------
@@ -454,6 +651,8 @@ class ReceiptListItem(BaseModel):
     manifest_sha256: str
     source_paper_path: str | None = None
     source_paper_sha256: str | None = None
+    audit_flags: list[str] = Field(default_factory=list)
+    reportable: bool = True
     verified: bool | None = None
 
 
@@ -487,6 +686,25 @@ class VerifyReceiptResponse(BaseModel):
     errors: list[str]
 
 
+class MetricDeltaResponse(BaseModel):
+    """Numeric score delta for a single metric retained across re-scoring."""
+
+    metric: str
+    previous_value: float
+    new_value: float
+    delta: float
+
+
+class MetricCoverageDiffResponse(BaseModel):
+    """Comparison of metric coverage between source receipt and re-scored receipt."""
+
+    retained: list[str] = Field(default_factory=list)
+    added: list[str] = Field(default_factory=list)
+    omitted: list[str] = Field(default_factory=list)
+    deltas: list[MetricDeltaResponse] = Field(default_factory=list)
+    warning: str | None = None
+
+
 class RescoreRequest(BaseModel):
     """Request to re-score an existing receipt 100% offline (or with an LLM judge)."""
 
@@ -496,6 +714,7 @@ class RescoreRequest(BaseModel):
     judge_base_url: str | None = None
     fallback_judge_model: str | None = None
     filter_ensembles: list[dict[str, Any]] | None = None
+    filters: list[str] | None = None
     metrics: list[str] | None = None
     output_name: str | None = None
 
@@ -506,6 +725,7 @@ class RescoreResponse(BaseModel):
     receipt_id: str
     path: str
     manifest: dict[str, Any]
+    metric_diff: MetricCoverageDiffResponse | None = None
 
 
 class NoiseFloorRequest(BaseModel):
@@ -562,6 +782,8 @@ class CompareRunSummary(BaseModel):
     total_completion_tokens: int
     mean_latency_ms: float | None = None
     source_paper_path: str | None = None
+    audit_flags: list[str] = Field(default_factory=list)
+    reportable: bool = True
     metrics: dict[str, CompareMetricEntry]
 
 
@@ -630,3 +852,77 @@ class CompareResponse(BaseModel):
     runs: list[CompareRunSummary]
     pairwise: list[PairwiseComparison]
     category_breakdown: list[CategoryBreakdownEntry]
+
+
+class DiscoveredLocalModelResponse(BaseModel):
+    """Single model discovered on a local endpoint."""
+
+    id: str
+    label: str
+    provider: str
+    base_url: str
+    input_usd_per_1m: float = 0.0
+    output_usd_per_1m: float = 0.0
+
+
+class DiscoveredLocalEndpointResponse(BaseModel):
+    """Local inference endpoint probe result."""
+
+    provider: str
+    name: str
+    base_url: str
+    reachable: bool
+    models: list[DiscoveredLocalModelResponse]
+    latency_ms: float | None = None
+
+
+class LocalDiscoveryResponse(BaseModel):
+    """Response for GET /api/byok/discover-local."""
+
+    endpoints: list[DiscoveredLocalEndpointResponse]
+
+
+class StarterTemplateItem(BaseModel):
+    """Offline clinical starter pack metadata."""
+
+    id: str
+    title: str
+    description: str
+    output_type: str
+    metrics: list[str]
+    filters: list[str]
+    num_samples: int
+
+
+class StartersListResponse(BaseModel):
+    """Response for GET /api/tasks/starters."""
+
+    starters: list[StarterTemplateItem]
+
+
+class TaskImportRequest(BaseModel):
+    """Request to import a Hugging Face dataset or materialize a clinical starter."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: str = Field(min_length=1)
+    config: str | None = None
+    split: str = "test"
+    limit: int = Field(default=50, ge=1, le=2000)
+    question_col: str | None = None
+    target_col: str | None = None
+    choices_col: str | None = None
+    task_name: str | None = None
+    filename: str | None = None
+
+
+class TaskImportResponse(BaseModel):
+    """Result of importing a dataset or clinical starter pack into tasks/."""
+
+    task_name: str
+    path: str
+    dataset_path: str
+    num_samples: int
+    source: str
+    output_type: str
+    metrics: list[str]

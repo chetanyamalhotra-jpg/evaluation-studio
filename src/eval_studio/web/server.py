@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import importlib
 import importlib.util
+import re
+import secrets
 import sys
 import threading
-from collections.abc import AsyncIterator
+import urllib.parse
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from eval_studio import __version__
@@ -28,6 +32,46 @@ _DEV_CORS_ORIGINS: list[str] = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]
+_LOCAL_HOSTNAMES: frozenset[str] = frozenset(
+    {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+)
+_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_TOKEN_META_RE = re.compile(
+    r'<meta\s+name=["\']eval-studio-token["\']\s+content=["\'][^"\']*["\']\s*/?>',
+    re.IGNORECASE,
+)
+
+
+def _extract_hostname(raw_host: str | None) -> str | None:
+    if not raw_host:
+        return None
+    cleaned = raw_host.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(f"//{cleaned}")
+        return parsed.hostname.lower() if parsed.hostname else None
+    except ValueError:
+        return None
+
+
+def _extract_origin_hostname(raw_origin: str | None) -> str | None:
+    if not raw_origin:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw_origin.strip())
+        return parsed.hostname.lower() if parsed.hostname else None
+    except ValueError:
+        return None
+
+
+def _inject_session_token_html(html_text: str, token: str) -> str:
+    meta_tag = f'<meta name="eval-studio-token" content="{token}" />'
+    if _TOKEN_META_RE.search(html_text):
+        return _TOKEN_META_RE.sub(meta_tag, html_text, count=1)
+    if "</head>" in html_text:
+        return html_text.replace("</head>", f"  {meta_tag}\n</head>", 1)
+    return f"{meta_tag}\n{html_text}"
 
 
 def check_pdf_available() -> bool:
@@ -51,6 +95,8 @@ class AppConfig:
     uploads_dir: Path
     examples_dir: Path
     static_dir: Path
+    allow_unsafe_plugins: bool = False
+    max_upload_bytes: int = 25 * 1024 * 1024
 
 
 @dataclass
@@ -71,6 +117,51 @@ class AppState:
 def get_studio_state(request: Request) -> AppState:
     """FastAPI dependency returning the typed AppState from `app.state.studio`."""
     return cast(AppState, request.app.state.studio)
+
+
+async def read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
+    """Stream an UploadFile in 64KB chunks, returning 413 if it exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 64 * 1024
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size ({max_bytes} bytes).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def assert_unsafe_plugins_allowed(
+    state: AppState,
+    *,
+    trust_remote_code: bool = False,
+    plugins: Sequence[str] | None = None,
+    yaml_text: str | None = None,
+    trust_tier: str | None = None,
+) -> None:
+    """Block Tier 3 Python plugins/code execution in Web Studio unless explicitly enabled."""
+    if state.config.allow_unsafe_plugins:
+        return
+    has_tier3 = bool(trust_remote_code) or bool(plugins)
+    if trust_tier and str(trust_tier).lower() in {"tier3_code_plugin", "code_plugin"}:
+        has_tier3 = True
+    if yaml_text and ("!function" in yaml_text or "tier3_code_plugin" in yaml_text):
+        has_tier3 = True
+    if has_tier3:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Tier 3 Python plugins and trust_remote_code are disabled in Web Studio. "
+                "Start server with --allow-unsafe-plugins to opt in."
+            ),
+        )
 
 
 def _extract_input_secrets(raw_input: Any) -> list[str]:
@@ -104,6 +195,9 @@ def _mount_optional_router(app: FastAPI, module_path: str) -> None:
     router = getattr(mod, "router", None)
     if router is not None:
         app.include_router(router)
+    extra_router = getattr(mod, "tasks_router", None)
+    if extra_router is not None:
+        app.include_router(extra_router)
 
 
 @contextlib.asynccontextmanager
@@ -143,6 +237,8 @@ def create_app(
     uploads_dir: Path | str | None = None,
     static_dir: Path | str | None = None,
     examples_dir: Path | str | None = None,
+    allow_unsafe_plugins: bool = False,
+    max_upload_bytes: int = 25 * 1024 * 1024,
 ) -> FastAPI:
     """Create and configure the Evaluation Studio FastAPI application."""
     ws = Path(workspace_dir).resolve() if workspace_dir is not None else Path.cwd().resolve()
@@ -169,8 +265,11 @@ def create_app(
         uploads_dir=upl,
         examples_dir=ex,
         static_dir=st,
+        allow_unsafe_plugins=allow_unsafe_plugins,
+        max_upload_bytes=max(1, int(max_upload_bytes)),
     )
     state = AppState(config=cfg)
+    session_token = secrets.token_urlsafe(32)
 
     app = FastAPI(
         title="Evaluation Studio",
@@ -180,6 +279,7 @@ def create_app(
 
     # Expose structured state and top-level fields cleanly for M3 extensibility
     app.state.studio = state
+    app.state.session_token = session_token
     app.state.workspace_dir = cfg.workspace_dir
     app.state.receipts_dir = cfg.receipts_dir
     app.state.tasks_dir = cfg.tasks_dir
@@ -189,6 +289,33 @@ def create_app(
     app.state.static_dir = cfg.static_dir
     app.state.runs_state = state.runs_state
     app.state.lock = state.lock
+
+    @app.middleware("http")
+    async def _local_security_middleware(request: Request, call_next: Any) -> Response:
+        host_name = _extract_hostname(request.headers.get("host"))
+        if host_name is not None and host_name not in _LOCAL_HOSTNAMES:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Forbidden: non-local Host header rejected."},
+            )
+        if request.url.path.startswith("/api/") and request.method.upper() in _MUTATING_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None:
+                origin_host = _extract_origin_hostname(origin)
+                if origin_host not in _LOCAL_HOSTNAMES:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Forbidden: cross-origin mutating request rejected."},
+                    )
+            provided_token = request.headers.get("x-eval-studio-token", "")
+            expected_token = str(getattr(request.app.state, "session_token", ""))
+            if not expected_token or not hmac.compare_digest(provided_token, expected_token):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Forbidden: missing or invalid X-Eval-Studio-Token."},
+                )
+        resp: Response = await call_next(request)
+        return resp
 
     app.add_middleware(
         CORSMiddleware,
@@ -259,7 +386,7 @@ def create_app(
         methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         include_in_schema=False,
     )
-    def spa_fallback(request: Request, full_path: str) -> FileResponse:
+    def spa_fallback(request: Request, full_path: str) -> Response:
         if full_path == "api" or full_path.startswith("api/") or request.method != "GET":
             raise HTTPException(status_code=404, detail="API endpoint not found")
 
@@ -273,8 +400,21 @@ def create_app(
             if not candidate.is_relative_to(static_root):
                 raise HTTPException(status_code=404, detail="Not found")
             if candidate.is_file():
+                if candidate == index_file:
+                    rendered = _inject_session_token_html(
+                        index_file.read_text(encoding="utf-8"),
+                        session_token,
+                    )
+                    return HTMLResponse(
+                        content=rendered,
+                        headers={"Cache-Control": "no-store"},
+                    )
                 return FileResponse(candidate)
 
-        return FileResponse(index_file)
+        rendered = _inject_session_token_html(
+            index_file.read_text(encoding="utf-8"),
+            session_token,
+        )
+        return HTMLResponse(content=rendered, headers={"Cache-Control": "no-store"})
 
     return app

@@ -35,7 +35,11 @@ from eval_studio.web.schemas import (
     CompiledPaperSummary,
     PaperSampleSummary,
 )
-from eval_studio.web.server import AppState, get_studio_state
+from eval_studio.web.server import (
+    AppState,
+    get_studio_state,
+    read_upload_limited,
+)
 
 router = APIRouter(prefix="/api/byop", tags=["byop"])
 
@@ -185,7 +189,7 @@ async def upload_paper(
             ),
         )
 
-    payload = await file.read()
+    payload = await read_upload_limited(file, state.config.max_upload_bytes)
     if not payload:
         raise HTTPException(status_code=422, detail="Uploaded paper file is empty.")
 

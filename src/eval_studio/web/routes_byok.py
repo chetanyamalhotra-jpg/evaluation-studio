@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from eval_studio.core.schema import EvalRequest, OutputType
+from eval_studio.gateway.discovery import adiscover_local_endpoints
 from eval_studio.gateway.http import HttpBYOKGateway
 from eval_studio.gateway.mock import MockGateway
 from eval_studio.gateway.secrets import (
@@ -24,7 +25,10 @@ from eval_studio.web.schemas import (
     ByokPresetsResponse,
     ByokStatusResponse,
     CacheStats,
+    DiscoveredLocalEndpointResponse,
+    DiscoveredLocalModelResponse,
     KeyActionResponse,
+    LocalDiscoveryResponse,
     ModelPreset,
     ProviderPreset,
     RoleKeyStatus,
@@ -362,3 +366,32 @@ async def test_connection(body: TestConnectionRequest) -> TestConnectionResponse
             reply_preview="",
             error=redact_secrets(str(exc)),
         )
+
+
+@router.get("/discover-local", response_model=LocalDiscoveryResponse)
+async def discover_local_endpoints_endpoint() -> LocalDiscoveryResponse:
+    """Concurrently probe Ollama, LM Studio, vLLM, and llama.cpp on localhost."""
+    results = await adiscover_local_endpoints(timeout_seconds=0.8)
+    return LocalDiscoveryResponse(
+        endpoints=[
+            DiscoveredLocalEndpointResponse(
+                provider=ep.provider,
+                name=ep.name,
+                base_url=ep.base_url,
+                reachable=ep.reachable,
+                latency_ms=ep.latency_ms,
+                models=[
+                    DiscoveredLocalModelResponse(
+                        id=m.id,
+                        label=m.label,
+                        provider=m.provider,
+                        base_url=m.base_url,
+                        input_usd_per_1m=m.input_usd_per_1m,
+                        output_usd_per_1m=m.output_usd_per_1m,
+                    )
+                    for m in ep.models
+                ],
+            )
+            for ep in results
+        ]
+    )

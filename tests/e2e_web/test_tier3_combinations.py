@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import socket
 import threading
 import time
@@ -711,11 +712,18 @@ def test_t3_11_ephemeral_uvicorn_live_http_spa_and_sse_smoke(web_app: Any) -> No
             assert presets.status_code == 200
             assert len(presets.json()["presets"]) >= 8
 
+            token = str(web_app.state.session_token)
             health = hc.get("/api/health").json()
             if health.get("static_ready"):
                 spa = hc.get("/compare")
                 assert spa.status_code == 200
                 assert spa.headers.get("content-type", "").startswith("text/html")
+                m = re.search(
+                    r'<meta\s+name=["\']eval-studio-token["\']\s+content=["\']([^"\']+)["\']',
+                    spa.text,
+                )
+                if m:
+                    token = m.group(1)
 
             launch = hc.post(
                 "/api/runs",
@@ -724,6 +732,7 @@ def test_t3_11_ephemeral_uvicorn_live_http_spa_and_sse_smoke(web_app: Any) -> No
                     "model_backend": "mock",
                     "model_id": "mock-deterministic",
                 },
+                headers={"X-Eval-Studio-Token": token},
             )
             assert launch.status_code in (200, 202)
             run_id = launch.json()["run_id"]

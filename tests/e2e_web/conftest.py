@@ -137,6 +137,7 @@ def client(web_app: Any) -> Iterator[Any]:
     """Yield a FastAPI TestClient wrapped in a context manager to trigger lifespan hooks."""
     testclient_mod = pytest.importorskip("fastapi.testclient")
     with testclient_mod.TestClient(web_app) as tc:
+        tc.headers["X-Eval-Studio-Token"] = web_app.state.session_token
         yield tc
 
 
@@ -149,6 +150,7 @@ def make_async_client(web_app: Any) -> Callable[[], Any]:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=web_app),
             base_url="http://testserver",
+            headers={"X-Eval-Studio-Token": web_app.state.session_token},
         ) as ac:
             yield ac
 

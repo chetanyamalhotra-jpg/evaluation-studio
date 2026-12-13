@@ -18,7 +18,9 @@ def _make_client(tmp_path: Path) -> TestClient:
         cache_dir=tmp_path / "cache",
         uploads_dir=tmp_path / "uploads" / "papers",
     )
-    return TestClient(app)
+    client = TestClient(app)
+    client.headers["X-Eval-Studio-Token"] = app.state.session_token
+    return client
 
 
 def test_health_and_byok_key_masking_never_echoes_secret(tmp_path: Path) -> None:

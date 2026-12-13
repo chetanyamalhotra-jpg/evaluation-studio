@@ -1,4 +1,4 @@
-import { RefreshCw, Search, ShieldCheck, ShieldX } from "lucide-react";
+import { AlertTriangle, RefreshCw, RotateCw, Search, ShieldCheck, ShieldX } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import {
@@ -10,8 +10,10 @@ import {
   LoadingSkeleton,
   MetricPill,
   SlideDrawer,
+  StatusBadge,
 } from "../components/common";
 import type {
+  MetricCoverageDiff,
   ReceiptDetailResponse,
   ReceiptListItem,
   ScoredSample,
@@ -24,18 +26,32 @@ export function ReceiptVaultPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ReceiptDetailResponse | null>(null);
   const [samples, setSamples] = useState<ScoredSample[]>([]);
+  const [sampleTotal, setSampleTotal] = useState(0);
+  const [sampleOffset, setSampleOffset] = useState(0);
+  const [sampleStatus, setSampleStatus] = useState<"all" | "passed" | "failed" | "truncated">("all");
   const [query, setQuery] = useState("");
   const [verifyResult, setVerifyResult] = useState<VerifyReceiptResponse | null>(null);
   const [drawerSample, setDrawerSample] = useState<ScoredSample | null>(null);
+
+  const [availableFilters, setAvailableFilters] = useState<string[]>([]);
+  const [rescoreFilters, setRescoreFilters] = useState<string[]>([]);
+  const [rescoreJudgeModel, setRescoreJudgeModel] = useState("");
+  const [metricDiff, setMetricDiff] = useState<MetricCoverageDiff | null>(null);
+
+  const [failedMode, setFailedMode] = useState<"errors" | "metric">("errors");
+  const [rerunStatus, setRerunStatus] = useState<string | null>(null);
+
   const [loading, setLoading] = useState(true);
   const [rescoring, setRescoring] = useState(false);
+  const [rerunning, setRerunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadList = async () => {
     setLoading(true);
     try {
-      const res = await api.listReceipts();
+      const [res, reg] = await Promise.all([api.listReceipts(), api.getRegistries()]);
       setReceipts(res.receipts);
+      setAvailableFilters(reg.filters);
       if (res.receipts.length > 0 && !selectedId) {
         setSelectedId(res.receipts[0]!.dir_name);
       }
@@ -51,22 +67,44 @@ export function ReceiptVaultPage() {
   }, []);
 
   useEffect(() => {
+    setSampleOffset(0);
+  }, [selectedId, query, sampleStatus]);
+
+  useEffect(() => {
     if (!selectedId) return;
     const controller = new AbortController();
     setVerifyResult(null);
+    setRerunStatus(null);
     Promise.all([
       api.getReceipt(selectedId, controller.signal),
-      api.getReceiptSamples(selectedId, { limit: 100, q: query || undefined }, controller.signal),
+      api.getReceiptSamples(
+        selectedId,
+        {
+          offset: sampleOffset,
+          limit: 50,
+          q: query || undefined,
+          status: sampleStatus,
+        },
+        controller.signal
+      ),
     ])
       .then(([d, s]) => {
         setDetail(d);
         setSamples(s.samples);
+        setSampleTotal(s.total);
+        setMetricDiff(d.manifest.metric_diff ?? null);
       })
       .catch((err: unknown) => {
         if (err instanceof Error && err.name !== "AbortError") setError(err.message);
       });
     return () => controller.abort();
-  }, [selectedId, query]);
+  }, [selectedId, query, sampleOffset, sampleStatus]);
+
+  const toggleRescoreFilter = (name: string) => {
+    setRescoreFilters((prev) =>
+      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
+    );
+  };
 
   const handleVerify = async () => {
     if (!selectedId) return;
@@ -84,7 +122,11 @@ export function ReceiptVaultPage() {
     setRescoring(true);
     setError(null);
     try {
-      const res = await api.rescoreReceipt(selectedId, {});
+      const res = await api.rescoreReceipt(selectedId, {
+        filters: rescoreFilters.length > 0 ? rescoreFilters : undefined,
+        judge_model: rescoreJudgeModel.trim() || undefined,
+      });
+      setMetricDiff(res.metric_diff ?? res.manifest.metric_diff ?? null);
       await loadList();
       setSelectedId(res.receipt_id);
     } catch (err: unknown) {
@@ -93,6 +135,45 @@ export function ReceiptVaultPage() {
       setRescoring(false);
     }
   };
+
+  const handleRerunFailed = async () => {
+    if (!selectedId) return;
+    setRerunning(true);
+    setError(null);
+    setRerunStatus("Running failed items...");
+    try {
+      const launched = await api.rerunFailedReceipt(selectedId, {
+        failed_mode: failedMode,
+      });
+      const stop = api.subscribeRunEvents(launched.run_id, {
+        onCompleted: () => {
+          setRerunning(false);
+          setRerunStatus(`Completed re-run into ${launched.output_dir}`);
+          void loadList().then(() => setSelectedId(launched.output_dir));
+          stop();
+        },
+        onBudgetExceeded: (ev) => {
+          setRerunning(false);
+          setError(ev.error);
+          setRerunStatus("Budget cap reached during re-run.");
+          stop();
+        },
+        onError: (ev) => {
+          setRerunning(false);
+          setError(ev.message);
+          setRerunStatus("Re-run failed.");
+          stop();
+        },
+      });
+    } catch (err: unknown) {
+      setRerunning(false);
+      setRerunStatus(null);
+      setError(err instanceof Error ? err.message : "Failed to start re-run of failed items.");
+    }
+  };
+
+  const filterOptions =
+    availableFilters.length > 0 ? availableFilters : ["clinical_normalize"];
 
   return (
     <div className="space-y-6">
@@ -104,7 +185,7 @@ export function ReceiptVaultPage() {
           Portable receipt vault and sample traces
         </h1>
         <p className="text-ui-base mt-1 max-w-[64ch]" style={{ color: "var(--text-secondary)" }}>
-          Audit cryptographic SHA-256 hashes, re-score runs offline, copy CLI reproduce commands, and inspect sample reasoning traces.
+          Audit cryptographic SHA-256 hashes, re-score runs offline with metric-coverage diffs, re-run failed items only, and inspect reasoning traces.
         </p>
       </div>
 
@@ -127,7 +208,7 @@ export function ReceiptVaultPage() {
             />
           ) : (
             <div
-              className="max-h-[36rem] divide-y overflow-y-auto"
+              className="max-h-[42rem] divide-y overflow-y-auto"
               style={{ borderColor: "var(--border-subtle)" }}
             >
               {receipts.map((r) => {
@@ -248,6 +329,225 @@ export function ReceiptVaultPage() {
                     ))}
                   </div>
 
+                  {/* Offline Re-Score & Re-Run Failed Controls */}
+                  <div className="space-y-3 px-5 py-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="text-ui-sm font-medium" style={{ color: "var(--text-secondary)" }}>
+                          Re-score filters:
+                        </span>
+                        {filterOptions.map((fname) => (
+                          <label
+                            key={fname}
+                            className="text-ui-sm inline-flex cursor-pointer items-center gap-1.5"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={rescoreFilters.includes(fname)}
+                              onChange={() => toggleRescoreFilter(fname)}
+                              className="h-4 w-4 accent-[var(--accent-cyan)]"
+                            />
+                            <span
+                              className="font-mono-num"
+                              style={{
+                                color:
+                                  fname === "clinical_normalize"
+                                    ? "var(--accent-cyan)"
+                                    : "var(--text-primary)",
+                              }}
+                            >
+                              {fname}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+
+                      <input
+                        value={rescoreJudgeModel}
+                        onChange={(e) => setRescoreJudgeModel(e.target.value)}
+                        placeholder="Optional judge (e.g. mock)"
+                        className="input-control font-mono-num px-3 py-1.5"
+                      />
+                    </div>
+
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-3 border-t pt-3"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      <div className="flex items-center gap-3">
+                        <span className="text-ui-sm font-medium" style={{ color: "var(--text-secondary)" }}>
+                          Failed item mode
+                        </span>
+                        <div
+                          role="radiogroup"
+                          aria-label="Failed item mode"
+                          className="inline-flex divide-x overflow-hidden rounded-md border"
+                          style={{ borderColor: "var(--border-subtle)" }}
+                        >
+                          {(["errors", "metric"] as const).map((m) => {
+                            const active = failedMode === m;
+                            return (
+                              <button
+                                key={m}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                onClick={() => setFailedMode(m)}
+                                className="telemetry-transition text-ui-sm cursor-pointer px-3 py-1 font-medium"
+                                style={{
+                                  backgroundColor: active
+                                    ? "var(--accent-cyan-soft)"
+                                    : "var(--bg-elevated)",
+                                  color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
+                                }}
+                              >
+                                {m}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        {rerunStatus && (
+                          <span
+                            className="font-mono-num text-ui-sm"
+                            style={{ color: "var(--accent-cyan)" }}
+                          >
+                            {rerunStatus}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={rerunning}
+                          onClick={() => void handleRerunFailed()}
+                          className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3.5 py-1.5 font-semibold hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                          style={{
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--accent-cyan)",
+                          }}
+                        >
+                          <RotateCw className="h-4 w-4" /> Re-run failed only
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {(detail.manifest.reportable === false ||
+                    (detail.manifest.audit_flags ?? []).includes("selection_biased_metric_rerun")) && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 border-b px-5 py-3 text-ui-sm font-medium"
+                      style={{
+                        borderColor: "var(--border-subtle)",
+                        backgroundColor: "var(--accent-rose-soft)",
+                        color: "var(--accent-rose)",
+                      }}
+                    >
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div>
+                        <span className="font-semibold">Non-reportable receipt (selection-biased): </span>
+                        This receipt was produced via a metric-mode failed-item re-run (
+                        {(detail.manifest.audit_flags ?? ["selection_biased_metric_rerun"]).join(", ")}
+                        ) and must not be reported as an unbiased benchmark score.
+                      </div>
+                    </div>
+                  )}
+
+                  {metricDiff && (
+                    <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+                      {metricDiff.omitted.length > 0 && (
+                        <div
+                          className="text-ui-sm px-5 py-3 font-medium"
+                          style={{
+                            backgroundColor: "var(--accent-amber-soft)",
+                            color: "var(--accent-amber)",
+                          }}
+                        >
+                          {metricDiff.warning ||
+                            `Omitted source metrics: ${metricDiff.omitted.join(", ")}`}
+                        </div>
+                      )}
+                      <div className="text-ui-sm flex flex-wrap items-center gap-6 px-5 py-3">
+                        <span>
+                          Retained:{" "}
+                          <span className="font-mono-num">
+                            {metricDiff.retained.join(", ") || "none"}
+                          </span>
+                        </span>
+                        <span>
+                          Added:{" "}
+                          <span className="font-mono-num" style={{ color: "var(--accent-emerald)" }}>
+                            {metricDiff.added.join(", ") || "none"}
+                          </span>
+                        </span>
+                        <span>
+                          Omitted:{" "}
+                          <span
+                            className="font-mono-num"
+                            style={{
+                              color:
+                                metricDiff.omitted.length > 0
+                                  ? "var(--accent-amber)"
+                                  : "var(--text-muted)",
+                            }}
+                          >
+                            {metricDiff.omitted.join(", ") || "none"}
+                          </span>
+                        </span>
+                      </div>
+                      {metricDiff.deltas.length > 0 && (
+                        <div className="overflow-x-auto">
+                          <table className="text-ui-sm w-full text-left">
+                            <thead>
+                              <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
+                                <th className="px-5 py-2.5 font-medium" style={{ color: "var(--text-secondary)" }}>
+                                  Metric
+                                </th>
+                                <th className="px-4 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
+                                  Previous
+                                </th>
+                                <th className="px-4 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
+                                  New
+                                </th>
+                                <th className="px-5 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
+                                  Delta
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+                              {metricDiff.deltas.map((d) => (
+                                <tr key={d.metric}>
+                                  <td className="font-mono-num px-5 py-2">{d.metric}</td>
+                                  <td className="font-mono-num px-4 py-2 text-right">
+                                    {d.previous_value.toFixed(4)}
+                                  </td>
+                                  <td className="font-mono-num px-4 py-2 text-right">
+                                    {d.new_value.toFixed(4)}
+                                  </td>
+                                  <td
+                                    className="font-mono-num px-5 py-2 text-right font-semibold"
+                                    style={{
+                                      color:
+                                        d.delta > 0
+                                          ? "var(--accent-emerald)"
+                                          : d.delta < 0
+                                            ? "var(--accent-rose)"
+                                            : "var(--text-muted)",
+                                    }}
+                                  >
+                                    {d.delta > 0 ? "+" : ""}
+                                    {d.delta.toFixed(4)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {detail.manifest.reproduce_command && (
                     <div
                       className="flex items-center justify-between gap-3 px-5 py-3"
@@ -263,21 +563,38 @@ export function ReceiptVaultPage() {
               </Card>
 
               <Card
-                title={`Sample inspector (${samples.length} / ${detail.total_samples})`}
+                title={`Sample inspector (${samples.length} of ${sampleTotal} matched / ${detail.total_samples} total)`}
                 subtitle="Select any row to inspect raw responses, reasoning traces, and scores"
                 padding="none"
                 actions={
-                  <div className="relative">
-                    <Search
-                      className="pointer-events-none absolute left-3 top-2.5 h-4 w-4"
-                      style={{ color: "var(--text-muted)" }}
-                    />
-                    <input
-                      value={query}
-                      onChange={(e) => setQuery(e.target.value)}
-                      placeholder="Filter samples..."
-                      className="input-control py-1.5 pl-9 pr-3"
-                    />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Filter sample status"
+                      value={sampleStatus}
+                      onChange={(e) =>
+                        setSampleStatus(
+                          e.target.value as "all" | "passed" | "failed" | "truncated"
+                        )
+                      }
+                      className="input-control py-1.5 px-2.5 text-ui-sm"
+                    >
+                      <option value="all">All statuses</option>
+                      <option value="passed">Passed</option>
+                      <option value="failed">Failed</option>
+                      <option value="truncated">Truncated</option>
+                    </select>
+                    <div className="relative">
+                      <Search
+                        className="pointer-events-none absolute left-3 top-2.5 h-4 w-4"
+                        style={{ color: "var(--text-muted)" }}
+                      />
+                      <input
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder="Filter samples..."
+                        className="input-control py-1.5 pl-9 pr-3"
+                      />
+                    </div>
                   </div>
                 }
               >
@@ -323,6 +640,36 @@ export function ReceiptVaultPage() {
                     </tbody>
                   </table>
                 </div>
+                <div
+                  className="flex items-center justify-between border-t px-5 py-2.5 text-ui-sm"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  <span className="font-mono-num" style={{ color: "var(--text-secondary)" }}>
+                    {sampleTotal === 0
+                      ? "0 results"
+                      : `Showing ${sampleOffset + 1}-${Math.min(sampleOffset + 50, sampleTotal)} of ${sampleTotal}`}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={sampleOffset === 0}
+                      onClick={() => setSampleOffset((prev) => Math.max(0, prev - 50))}
+                      className="telemetry-transition cursor-pointer rounded-md border px-2.5 py-1 font-medium disabled:cursor-not-allowed disabled:opacity-40"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sampleOffset + 50 >= sampleTotal}
+                      onClick={() => setSampleOffset((prev) => prev + 50)}
+                      className="telemetry-transition cursor-pointer rounded-md border px-2.5 py-1 font-medium disabled:cursor-not-allowed disabled:opacity-40"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
               </Card>
             </>
           )}
@@ -354,9 +701,12 @@ export function ReceiptVaultPage() {
                   style={{ backgroundColor: "var(--bg-elevated)" }}
                 >
                   <span className="font-semibold">Response #{idx + 1}</span>
-                  <span className="font-mono-num" style={{ color: "var(--text-secondary)" }}>
-                    {resp.model_id} · {resp.latency_ms.toFixed(0)} ms
-                  </span>
+                  <div className="flex items-center gap-3">
+                    {resp.thinking_truncated && <StatusBadge status="WARNING" />}
+                    <span className="font-mono-num" style={{ color: "var(--text-secondary)" }}>
+                      {resp.model_id} · {resp.latency_ms.toFixed(0)} ms
+                    </span>
+                  </div>
                 </div>
                 {resp.reasoning_trace && (
                   <CodeBlock

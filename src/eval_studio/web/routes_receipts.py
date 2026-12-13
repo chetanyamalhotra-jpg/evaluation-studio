@@ -6,11 +6,12 @@ import json
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from eval_studio.core.execution import validate_filter_names
 from eval_studio.core.runner import build_judge_from_args, rescore_receipt
 from eval_studio.core.schema import FilterEnsembleSpec, ScoredSample, TaskSpec
 from eval_studio.gateway.secrets import redact_secrets
@@ -20,6 +21,7 @@ from eval_studio.stats.aggregation import mcnemar_test
 from eval_studio.stats.bootstrap import paired_bootstrap_test
 from eval_studio.stats.noise_floor import measure_noise_floor
 from eval_studio.tasks.loader import load_task_spec
+from eval_studio.web.routes_runs import launch_background_run
 from eval_studio.web.schemas import (
     CategoryBreakdownEntry,
     CompareMetricEntry,
@@ -28,6 +30,8 @@ from eval_studio.web.schemas import (
     CompareRunSummary,
     ItemDiff,
     McNemarSummary,
+    MetricCoverageDiffResponse,
+    MetricDeltaResponse,
     NoiseFloorRequest,
     NoiseFloorResponse,
     PairedBootstrapSummary,
@@ -36,11 +40,18 @@ from eval_studio.web.schemas import (
     ReceiptListItem,
     ReceiptSamplesResponse,
     ReceiptsListResponse,
+    RerunFailedRequest,
     RescoreRequest,
     RescoreResponse,
+    RunLaunchRequest,
+    RunLaunchResponse,
     VerifyReceiptResponse,
 )
-from eval_studio.web.server import AppState, get_studio_state
+from eval_studio.web.server import (
+    AppState,
+    assert_unsafe_plugins_allowed,
+    get_studio_state,
+)
 
 router = APIRouter(prefix="/api/receipts", tags=["receipts"])
 
@@ -199,6 +210,8 @@ def list_receipts(state: StateDep) -> ReceiptsListResponse:
                 manifest_sha256=manifest.manifest_sha256,
                 source_paper_path=manifest.source_paper_path,
                 source_paper_sha256=manifest.source_paper_sha256,
+                audit_flags=list(manifest.audit_flags),
+                reportable=manifest.reportable,
             )
         )
 
@@ -310,6 +323,8 @@ def compare_receipts_endpoint(
                 total_completion_tokens=manifest.total_completion_tokens,
                 mean_latency_ms=mean_latency,
                 source_paper_path=manifest.source_paper_path,
+                audit_flags=list(manifest.audit_flags),
+                reportable=manifest.reportable,
                 metrics=metric_entries,
             )
         )
@@ -494,36 +509,69 @@ def get_receipt_samples(
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     q: Annotated[str | None, Query()] = None,
+    status: Annotated[Literal["all", "passed", "failed", "truncated"], Query()] = "all",
 ) -> ReceiptSamplesResponse:
-    """Return paginated and searchable sample records from samples.jsonl."""
+    """Stream paginated and searchable sample records from samples.jsonl without full-file RAM."""
     receipt_dir = _resolve_receipt_dir(receipt_id, state)
-    _, samples = _load_manifest_and_samples(receipt_dir)
+    samples_path = receipt_dir / "samples.jsonl"
+    if not samples_path.is_file():
+        raise HTTPException(status_code=404, detail="Receipt samples.jsonl not found.")
 
-    if q and q.strip():
-        needle = q.strip().casefold()
-        filtered: list[ScoredSample] = []
-        for s in samples:
-            haystack = " ".join(
-                [
-                    s.sample_id,
-                    s.input_text,
-                    str(s.target),
-                    " ".join(r.text or "" for r in s.raw_responses),
-                    " ".join(r.reasoning_trace or "" for r in s.raw_responses),
-                    json.dumps(s.filtered_responses, ensure_ascii=False),
-                ]
-            ).casefold()
-            if needle in haystack:
-                filtered.append(s)
-        samples = filtered
+    needle = q.strip().casefold() if (q and q.strip()) else None
+    matched_count = 0
+    page: list[dict[str, Any]] = []
 
-    total = len(samples)
-    page = samples[offset : offset + limit]
+    with samples_path.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                sample = ScoredSample.model_validate_json(stripped)
+            except Exception:
+                continue
+
+            if status != "all":
+                has_err = any(
+                    bool((r.metadata or {}).get("error")) for r in sample.raw_responses
+                )
+                is_trunc = any(r.thinking_truncated for r in sample.raw_responses)
+                flat_scores = _flatten_sample_scores(sample)
+                first_score = next(iter(flat_scores.values()), None)
+                if status == "truncated" and not is_trunc:
+                    continue
+                if status == "failed" and not (
+                    has_err or is_trunc or (first_score is not None and first_score < 1.0)
+                ):
+                    continue
+                if status == "passed" and (
+                    has_err or is_trunc or (first_score is not None and first_score < 1.0)
+                ):
+                    continue
+
+            if needle is not None:
+                haystack = " ".join(
+                    [
+                        sample.sample_id,
+                        sample.input_text,
+                        str(sample.target),
+                        " ".join(r.text or "" for r in sample.raw_responses),
+                        " ".join(r.reasoning_trace or "" for r in sample.raw_responses),
+                        json.dumps(sample.filtered_responses, ensure_ascii=False),
+                    ]
+                ).casefold()
+                if needle not in haystack:
+                    continue
+
+            if offset <= matched_count < offset + limit:
+                page.append(sample.model_dump(mode="json"))
+            matched_count += 1
+
     return ReceiptSamplesResponse(
-        total=total,
+        total=matched_count,
         offset=offset,
         limit=limit,
-        samples=[s.model_dump(mode="json") for s in page],
+        samples=page,
     )
 
 
@@ -544,6 +592,10 @@ def rescore_receipt_endpoint(
     """Re-score an existing receipt offline (or with judge/filter/metric overrides)."""
     receipt_dir = _resolve_receipt_dir(receipt_id, state)
     orig_manifest, _ = _load_manifest_and_samples(receipt_dir)
+    assert_unsafe_plugins_allowed(
+        state,
+        trust_remote_code=bool(orig_manifest.redacted_config.get("trust_remote_code", False)),
+    )
 
     out_name = payload.output_name or f"{receipt_dir.name}-rescored"
     safe_out = _SAFE_DIR_RE.sub("_", out_name).strip("._") or f"{receipt_dir.name}-rescored"
@@ -564,6 +616,9 @@ def rescore_receipt_endpoint(
 
     override_task_path: Path | None = None
     try:
+        cleaned_filters = (
+            validate_filter_names(payload.filters) if payload.filters else None
+        )
         if payload.metrics or payload.filter_ensembles:
             if orig_manifest.task_path and Path(orig_manifest.task_path).is_file():
                 base_spec = load_task_spec(Path(orig_manifest.task_path))
@@ -591,6 +646,7 @@ def rescore_receipt_endpoint(
             output_dir=out_dir,
             task_path=override_task_path,
             judge=judge,
+            filter_names=cleaned_filters if payload.filter_ensembles is None else None,
         )
     except Exception as exc:
         raise HTTPException(
@@ -607,8 +663,76 @@ def rescore_receipt_endpoint(
         if out_dir.is_relative_to(ws)
         else out_dir.as_posix()
     )
+    diff_resp: MetricCoverageDiffResponse | None = None
+    if new_manifest.metric_diff is not None:
+        diff_resp = MetricCoverageDiffResponse(
+            retained=list(new_manifest.metric_diff.retained),
+            added=list(new_manifest.metric_diff.added),
+            omitted=list(new_manifest.metric_diff.omitted),
+            deltas=[
+                MetricDeltaResponse(
+                    metric=d.metric,
+                    previous_value=d.previous_value,
+                    new_value=d.new_value,
+                    delta=d.delta,
+                )
+                for d in new_manifest.metric_diff.deltas
+            ],
+            warning=new_manifest.metric_diff.warning,
+        )
     return RescoreResponse(
         receipt_id=out_dir.name,
         path=rel_path,
         manifest=new_manifest.model_dump(mode="json"),
+        metric_diff=diff_resp,
+    )
+
+
+@router.post("/{receipt_id}/rerun-failed", response_model=RunLaunchResponse)
+async def rerun_failed_receipt_endpoint(
+    receipt_id: str,
+    payload: RerunFailedRequest,
+    state: StateDep,
+) -> RunLaunchResponse:
+    """Re-run only failed/truncated items from an existing receipt into a new receipt."""
+    receipt_dir = _resolve_receipt_dir(receipt_id, state)
+    orig_manifest, _ = _load_manifest_and_samples(receipt_dir)
+    if not orig_manifest.task_path:
+        raise HTTPException(
+            status_code=422,
+            detail="Source receipt manifest does not record task_path for re-running failed items.",
+        )
+
+    cfg = orig_manifest.redacted_config
+    saved_filters = [str(f) for f in (cfg.get("filters") or [])]
+    launch_req = RunLaunchRequest(
+        task_path=orig_manifest.task_path,
+        model_backend=payload.model_backend or orig_manifest.backend,
+        model_id=payload.model_id or orig_manifest.model_id,
+        base_url=payload.base_url or cfg.get("base_url"),
+        judge_model=payload.judge_model or cfg.get("judge_model"),
+        judge_base_url=payload.judge_base_url or cfg.get("judge_base_url"),
+        fallback_judge_model=payload.fallback_judge_model or cfg.get("fallback_judge_model"),
+        limit=cfg.get("limit"),
+        repeats=int(cfg.get("repeats") or 1),
+        concurrency=payload.concurrency,
+        enable_thinking=(
+            payload.enable_thinking
+            if payload.enable_thinking is not None
+            else bool(cfg.get("enable_thinking", False))
+        ),
+        think_end_token=payload.think_end_token or cfg.get("think_end_token"),
+        apply_chat_template=bool(cfg.get("apply_chat_template", False)),
+        add_bos_token=cfg.get("add_bos_token"),
+        max_cost_usd=payload.max_cost_usd,
+        trust_remote_code=bool(cfg.get("trust_remote_code", False)),
+        filters=saved_filters,
+        reasoning_effort=cfg.get("reasoning_effort"),
+        rerun_failed_from=str(receipt_dir),
+        failed_mode=payload.failed_mode,
+    )
+    return await launch_background_run(
+        launch_req,
+        state,
+        parent_run_id=orig_manifest.run_id,
     )

@@ -1,4 +1,4 @@
-import { BarChart3 } from "lucide-react";
+import { AlertTriangle, BarChart3 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import {
@@ -19,6 +19,7 @@ import { formatMetric, formatUsd } from "../utils/format";
 
 export function CompareLabPage() {
   const [receipts, setReceipts] = useState<ReceiptListItem[]>([]);
+  const [includeNonReportable, setIncludeNonReportable] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [baselineId, setBaselineId] = useState<string>("");
   const [comparison, setComparison] = useState<CompareResponse | null>(null);
@@ -32,12 +33,13 @@ export function CompareLabPage() {
       .listReceipts(controller.signal)
       .then((res) => {
         setReceipts(res.receipts);
-        if (res.receipts.length >= 2) {
-          const initial = res.receipts.slice(0, 2).map((r) => r.dir_name);
+        const reportableList = res.receipts.filter((r) => r.reportable !== false);
+        if (reportableList.length >= 2) {
+          const initial = reportableList.slice(0, 2).map((r) => r.dir_name);
           setSelectedIds(initial);
           setBaselineId(initial[0] ?? "");
-        } else if (res.receipts.length === 1) {
-          const only = res.receipts[0]!.dir_name;
+        } else if (reportableList.length === 1) {
+          const only = reportableList[0]!.dir_name;
           setSelectedIds([only]);
           setBaselineId(only);
         }
@@ -77,6 +79,17 @@ export function CompareLabPage() {
     }
   };
 
+  const visibleReceipts = includeNonReportable
+    ? receipts
+    : receipts.filter((r) => r.reportable !== false);
+  const hiddenNonReportableCount = receipts.filter((r) => r.reportable === false).length;
+  const hasSelectedNonReportable =
+    comparison?.runs.some(
+      (r) =>
+        r.reportable === false ||
+        (r.audit_flags ?? []).includes("selection_biased_metric_rerun")
+    ) ?? false;
+
   const primaryMetric =
     comparison?.runs[0] ? Object.keys(comparison.runs[0].metrics)[0] ?? "exact_match" : "exact_match";
 
@@ -107,10 +120,54 @@ export function CompareLabPage() {
 
       {error && <ErrorBanner error={error} />}
 
+      {hasSelectedNonReportable && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-md border px-4 py-3 text-ui-sm font-medium"
+          style={{
+            borderColor: "var(--accent-rose)",
+            backgroundColor: "var(--accent-rose-soft)",
+            color: "var(--accent-rose)",
+          }}
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <span className="font-semibold">Exploratory comparison warning: </span>
+            One or more selected receipts carry{" "}
+            <span className="font-mono-num">selection_biased_metric_rerun</span> and are marked
+            non-reportable.
+          </div>
+        </div>
+      )}
+
       <Card
         title="Select receipts and baseline"
         subtitle="Check two or more runs to compare and designate one baseline reference"
         padding="none"
+        actions={
+          hiddenNonReportableCount > 0 || includeNonReportable ? (
+            <label className="text-ui-sm inline-flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={includeNonReportable}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setIncludeNonReportable(next);
+                  if (!next) {
+                    const allowed = new Set(
+                      receipts.filter((r) => r.reportable !== false).map((r) => r.dir_name)
+                    );
+                    setSelectedIds((prev) => prev.filter((id) => allowed.has(id)));
+                  }
+                }}
+                className="h-4 w-4 accent-[var(--accent-rose)]"
+              />
+              <span style={{ color: "var(--text-secondary)" }}>
+                Include non-reportable / exploratory runs ({hiddenNonReportableCount})
+              </span>
+            </label>
+          ) : undefined
+        }
       >
         {loadingList ? (
           <LoadingSkeleton variant="row" lines={4} />
@@ -146,7 +203,7 @@ export function CompareLabPage() {
                 </tr>
               </thead>
               <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                {receipts.map((r) => {
+                {visibleReceipts.map((r) => {
                   const checked = selectedIds.includes(r.dir_name);
                   const isBase = baselineId === r.dir_name;
                   return (

@@ -1,9 +1,10 @@
-import { CheckCircle2, FlaskConical, Save, Scale, Upload } from "lucide-react";
+import { CheckCircle2, Download, FlaskConical, Save, Scale, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { Badge, Card, CodeBlock, ErrorBanner, StatusBadge } from "../components/common";
 import type {
   CalibrateResponse,
+  StarterTemplateItem,
   TaskSummary,
   ValidateTaskResponse,
 } from "../types/evalStudio";
@@ -31,6 +32,12 @@ const STARTER_CALIBRATION = `{"judge_label": 1, "human_label": 1}
 
 export function TestWorkbenchPage() {
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [starters, setStarters] = useState<StarterTemplateItem[]>([]);
+  const [availableFilters, setAvailableFilters] = useState<string[]>([]);
+  const [hfRef, setHfRef] = useState("");
+  const [hfSplit, setHfSplit] = useState("test");
+  const [hfLimit, setHfLimit] = useState(50);
+  const [importing, setImporting] = useState(false);
   const [filename, setFilename] = useState("custom_clinical_qa.yaml");
   const [yamlText, setYamlText] = useState(STARTER_YAML);
   const [validation, setValidation] = useState<ValidateTaskResponse | null>(null);
@@ -42,10 +49,53 @@ export function TestWorkbenchPage() {
 
   const refreshTasks = async () => {
     try {
-      const res = await api.listTasks();
+      const [res, reg, st] = await Promise.all([
+        api.listTasks(),
+        api.getRegistries(),
+        api.listStarterTemplates(),
+      ]);
       setTasks(res.tasks);
+      setAvailableFilters(reg.filters);
+      setStarters(st.starters);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load tasks.");
+    }
+  };
+
+  const handleImportSource = async (source: string) => {
+    const cleaned = source.trim();
+    if (!cleaned) return;
+    setError(null);
+    setImporting(true);
+    try {
+      const res = await api.importTask({
+        source: cleaned,
+        split: hfSplit,
+        limit: hfLimit,
+      });
+      await refreshTasks();
+      await handleLoadTask(res.path);
+      setSavedPath(res.path);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Dataset import failed.");
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const insertFilterPreset = (filterName: string) => {
+    if (yamlText.includes(`name: ${filterName}`)) return;
+    if (yamlText.includes("filter_ensembles:")) {
+      setYamlText((prev) =>
+        prev.replace(
+          "filter_ensembles:",
+          `filter_ensembles:\n  - name: ${filterName}\n    steps:\n      - name: ${filterName}`
+        )
+      );
+    } else {
+      setYamlText((prev) =>
+        `${prev.trimEnd()}\nfilter_ensembles:\n  - name: ${filterName}\n    steps:\n      - name: ${filterName}\n`
+      );
     }
   };
 
@@ -179,6 +229,94 @@ export function TestWorkbenchPage() {
                 />
               </div>
             </label>
+          </div>
+
+          <div
+            className="grid grid-cols-1 gap-3 border-b p-4 sm:grid-cols-2"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <div className="space-y-2">
+              <div className="text-ui-sm font-medium" style={{ color: "var(--text-secondary)" }}>
+                Clinical starter packs (offline)
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {starters.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    disabled={importing}
+                    onClick={() => void handleImportSource(`starter:${st.id}`)}
+                    title={st.description}
+                    className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 font-medium hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                    style={{ borderColor: "var(--border-subtle)", color: "var(--accent-cyan)" }}
+                  >
+                    + {st.title}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-ui-sm font-medium" style={{ color: "var(--text-secondary)" }}>
+                Import Hugging Face dataset
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={hfRef}
+                  onChange={(e) => setHfRef(e.target.value)}
+                  placeholder="hf:org/dataset"
+                  className="input-control font-mono-num min-w-0 flex-1 px-2.5 py-1.5"
+                />
+                <input
+                  value={hfSplit}
+                  onChange={(e) => setHfSplit(e.target.value)}
+                  aria-label="Hugging Face split"
+                  className="input-control font-mono-num w-20 px-2 py-1.5"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={2000}
+                  value={hfLimit}
+                  onChange={(e) => setHfLimit(Number(e.target.value) || 50)}
+                  aria-label="Import row limit"
+                  className="input-control font-mono-num w-20 px-2 py-1.5"
+                />
+                <button
+                  type="button"
+                  disabled={importing || !hfRef.trim()}
+                  onClick={() => void handleImportSource(hfRef)}
+                  className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 font-medium hover:bg-[var(--bg-elevated)] disabled:opacity-40"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
+                >
+                  <Download className="h-4 w-4" /> Import
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            className="text-ui-sm flex flex-wrap items-center gap-2 border-b px-4 py-2.5"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <span style={{ color: "var(--text-secondary)" }}>Add filter preset:</span>
+            {(availableFilters.length > 0 ? availableFilters : ["clinical_normalize"]).map((fname) => (
+              <button
+                key={fname}
+                type="button"
+                onClick={() => insertFilterPreset(fname)}
+                className="telemetry-transition font-mono-num text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 hover:bg-[var(--bg-elevated)]"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  color:
+                    fname === "clinical_normalize"
+                      ? "var(--accent-cyan)"
+                      : "var(--text-primary)",
+                }}
+              >
+                + {fname}
+              </button>
+            ))}
           </div>
 
           <textarea

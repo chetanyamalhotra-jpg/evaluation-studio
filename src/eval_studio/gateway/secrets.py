@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import urllib.parse
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,8 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk_[A-Za-z0-9_-]{12,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{16,}"),
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{12,}"),
-    re.compile(r"(?i)api-subscription-key\s*[:=]\s*\S+"),
+    re.compile(r"(?i)(?:api-subscription-key|x-api-key|x-goog-api-key|authorization)\s*[:=]\s*['\"]?[^\s,;'\"]+['\"]?"),
+    re.compile(r"(?i)([?&](?:key|api_key|apikey|token|access_token)=)([^&\s]+)"),
 )
 
 REDACTED_PLACEHOLDER = "[REDACTED_SECRET]"
@@ -229,17 +231,25 @@ def active_env_secrets() -> tuple[str, ...]:
 
 
 def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
-    """Scrub known API key patterns, env secrets, and runtime-loaded secrets from text."""
+    """Scrub known API key patterns, env secrets, and URL-encoded runtime secrets from text."""
     redacted = text
     with _SECRETS_LOCK:
         loaded_snapshot = tuple(_LOADED_SECRETS)
         session_snapshot = tuple(_SESSION_KEYS.values())
     all_literals = (*extra_secrets, *active_env_secrets(), *loaded_snapshot, *session_snapshot)
-    for secret in sorted(set(all_literals), key=len, reverse=True):
+    expanded: set[str] = set()
+    for secret in all_literals:
         if secret and len(secret) >= 6:
-            redacted = redacted.replace(secret, REDACTED_PLACEHOLDER)
+            expanded.add(secret)
+            expanded.add(urllib.parse.quote(secret, safe=""))
+            expanded.add(urllib.parse.quote_plus(secret))
+    for secret in sorted(expanded, key=len, reverse=True):
+        redacted = redacted.replace(secret, REDACTED_PLACEHOLDER)
     for pattern in _SECRET_PATTERNS:
-        redacted = pattern.sub(REDACTED_PLACEHOLDER, redacted)
+        if pattern.groups == 2:
+            redacted = pattern.sub(rf"\1{REDACTED_PLACEHOLDER}", redacted)
+        else:
+            redacted = pattern.sub(REDACTED_PLACEHOLDER, redacted)
     return redacted
 
 

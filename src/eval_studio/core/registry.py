@@ -39,6 +39,9 @@ _BUILTIN_SPECS: dict[str, dict[str, str]] = {
         "take_first_k": "eval_studio.scoring.filters:TakeFirstKFilter",
         "majority_vote": "eval_studio.scoring.filters:MajorityVoteFilter",
         "think_strip": "eval_studio.scoring.filters:ThinkStripFilter",
+        "unicode_dash_normalize": "eval_studio.scoring.filters:UnicodeDashNormalizeFilter",
+        "clinical_unit_strip": "eval_studio.scoring.filters:ClinicalUnitStripFilter",
+        "clinical_normalize": "eval_studio.scoring.filters:ClinicalNormalizeFilter",
     },
     "eval_studio.metrics": {
         "acc": "eval_studio.scoring.metrics:acc",
@@ -53,6 +56,7 @@ _BUILTIN_SPECS: dict[str, dict[str, str]] = {
         "weighted_perplexity": "eval_studio.scoring.metrics:weighted_perplexity",
         "bypass": "eval_studio.scoring.metrics:bypass",
         "exact_match": "eval_studio.scoring.metrics:exact_match",
+        "clinical_normalized_match": "eval_studio.scoring.metrics:clinical_normalized_match",
         "numeric_exact_match": "eval_studio.scoring.metrics:numeric_exact_match",
         "whole_word_match": "eval_studio.scoring.metrics:whole_word_match",
         "latex_exact_match": "eval_studio.scoring.metrics:latex_exact_match",
@@ -228,10 +232,15 @@ def load_plugins(
     modules: Sequence[str],
     *,
     trust_remote_code: bool = False,
+    allow_external_plugins: bool = True,
 ) -> list[str]:
     """Import custom plugin modules or .py paths after verifying --trust-remote-code."""
     if not modules:
         return []
+    if not allow_external_plugins:
+        raise PluginLoadError(
+            "External Tier 3 plugins are disabled in this runtime context."
+        )
     if not trust_remote_code:
         raise PluginLoadError(
             "Loading custom plugins via --plugins requires explicit --trust-remote-code opt-in."
