@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -11,16 +10,23 @@ from typing import Annotated, Any, Literal
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from eval_studio.cache.triage_store import TriageStore
 from eval_studio.core.execution import validate_filter_names
 from eval_studio.core.runner import build_judge_from_args, rescore_receipt
 from eval_studio.core.schema import FilterEnsembleSpec, ScoredSample, TaskSpec
 from eval_studio.gateway.secrets import redact_secrets
 from eval_studio.receipts.manifest import ReceiptManifest
+from eval_studio.receipts.triage import (
+    SingleTriageFilter,
+    compute_triage_summary,
+    stream_filtered_samples,
+)
 from eval_studio.receipts.verify import verify_receipt
 from eval_studio.stats.aggregation import mcnemar_test
 from eval_studio.stats.bootstrap import paired_bootstrap_test
 from eval_studio.stats.noise_floor import measure_noise_floor
 from eval_studio.tasks.loader import load_task_spec
+from eval_studio.tasks.slice_export import export_slice_as_byot_task
 from eval_studio.web.routes_runs import launch_background_run
 from eval_studio.web.schemas import (
     CategoryBreakdownEntry,
@@ -45,6 +51,12 @@ from eval_studio.web.schemas import (
     RescoreResponse,
     RunLaunchRequest,
     RunLaunchResponse,
+    SampleTriageItem,
+    SampleTriageRequest,
+    SampleTriageResponse,
+    SliceExportRequest,
+    SliceExportResponse,
+    TriageSummaryResponse,
     VerifyReceiptResponse,
 )
 from eval_studio.web.server import (
@@ -510,68 +522,201 @@ def get_receipt_samples(
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     q: Annotated[str | None, Query()] = None,
     status: Annotated[Literal["all", "passed", "failed", "truncated"], Query()] = "all",
+    triage_filter: Annotated[SingleTriageFilter, Query()] = "all",
+    tag: Annotated[str | None, Query()] = None,
 ) -> ReceiptSamplesResponse:
-    """Stream paginated and searchable sample records from samples.jsonl without full-file RAM."""
+    """Stream paginated, triage-filtered, and searchable sample records from samples.jsonl."""
     receipt_dir = _resolve_receipt_dir(receipt_id, state)
     samples_path = receipt_dir / "samples.jsonl"
     if not samples_path.is_file():
         raise HTTPException(status_code=404, detail="Receipt samples.jsonl not found.")
 
-    needle = q.strip().casefold() if (q and q.strip()) else None
-    matched_count = 0
-    page: list[dict[str, Any]] = []
+    manifest = ReceiptManifest.model_validate_json(
+        (receipt_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    expect_judge = "llm_judge" in manifest.metrics
+    store = TriageStore(state.effective_cache_dir())
+    tmap = store.get_tags_for_receipt(receipt_dir.name)
+    tag_counts = store.get_tag_counts(receipt_dir.name)
 
-    with samples_path.open("r", encoding="utf-8") as fh:
-        for raw_line in fh:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                sample = ScoredSample.model_validate_json(stripped)
-            except Exception:
-                continue
-
-            if status != "all":
-                has_err = any(
-                    bool((r.metadata or {}).get("error")) for r in sample.raw_responses
-                )
-                is_trunc = any(r.thinking_truncated for r in sample.raw_responses)
-                flat_scores = _flatten_sample_scores(sample)
-                first_score = next(iter(flat_scores.values()), None)
-                if status == "truncated" and not is_trunc:
-                    continue
-                if status == "failed" and not (
-                    has_err or is_trunc or (first_score is not None and first_score < 1.0)
-                ):
-                    continue
-                if status == "passed" and (
-                    has_err or is_trunc or (first_score is not None and first_score < 1.0)
-                ):
-                    continue
-
-            if needle is not None:
-                haystack = " ".join(
-                    [
-                        sample.sample_id,
-                        sample.input_text,
-                        str(sample.target),
-                        " ".join(r.text or "" for r in sample.raw_responses),
-                        " ".join(r.reasoning_trace or "" for r in sample.raw_responses),
-                        json.dumps(sample.filtered_responses, ensure_ascii=False),
-                    ]
-                ).casefold()
-                if needle not in haystack:
-                    continue
-
-            if offset <= matched_count < offset + limit:
-                page.append(sample.model_dump(mode="json"))
-            matched_count += 1
-
-    return ReceiptSamplesResponse(
-        total=matched_count,
+    page = stream_filtered_samples(
+        samples_path,
         offset=offset,
         limit=limit,
-        samples=page,
+        q=q,
+        status=status,
+        triage_filter=triage_filter,
+        tag=tag,
+        triage_map=tmap,
+        expect_judge=expect_judge,
+    )
+    triage_out: dict[str, SampleTriageItem] = {}
+    for s in page.samples:
+        rec = tmap.get(s.sample_id)
+        if rec is not None:
+            triage_out[s.sample_id] = SampleTriageItem(
+                receipt_id=rec.receipt_id,
+                sample_id=rec.sample_id,
+                tags=rec.tags,
+                note=rec.note,
+                updated_at_utc=rec.updated_at_utc,
+            )
+
+    return ReceiptSamplesResponse(
+        total=page.total,
+        offset=offset,
+        limit=limit,
+        samples=[s.model_dump(mode="json") for s in page.samples],
+        triage_by_sample=triage_out,
+        tag_counts=tag_counts,
+    )
+
+
+@router.put("/{receipt_id}/samples/{sample_id}/triage", response_model=SampleTriageResponse)
+def put_sample_triage(
+    receipt_id: str,
+    sample_id: str,
+    payload: SampleTriageRequest,
+    state: StateDep,
+) -> SampleTriageResponse:
+    """Upsert or clear persistent failure triage tags and reviewer note for a sample."""
+    receipt_dir = _resolve_receipt_dir(receipt_id, state)
+    store = TriageStore(state.effective_cache_dir())
+    try:
+        rec = store.set_sample_triage(
+            receipt_dir.name,
+            sample_id,
+            tags=payload.tags,
+            note=payload.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from None
+
+    triage_item = (
+        SampleTriageItem(
+            receipt_id=rec.receipt_id,
+            sample_id=rec.sample_id,
+            tags=rec.tags,
+            note=rec.note,
+            updated_at_utc=rec.updated_at_utc,
+        )
+        if rec is not None
+        else None
+    )
+    return SampleTriageResponse(
+        receipt_id=receipt_dir.name,
+        sample_id=sample_id,
+        triage=triage_item,
+        tag_counts=store.get_tag_counts(receipt_dir.name),
+    )
+
+
+@router.get("/{receipt_id}/triage/summary", response_model=TriageSummaryResponse)
+def get_triage_summary(
+    receipt_id: str,
+    state: StateDep,
+) -> TriageSummaryResponse:
+    """Return sample counts across all single-receipt triage filters and failure tags."""
+    receipt_dir = _resolve_receipt_dir(receipt_id, state)
+    samples_path = receipt_dir / "samples.jsonl"
+    if not samples_path.is_file():
+        raise HTTPException(status_code=404, detail="Receipt samples.jsonl not found.")
+    manifest = ReceiptManifest.model_validate_json(
+        (receipt_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    store = TriageStore(state.effective_cache_dir())
+    tmap = store.get_tags_for_receipt(receipt_dir.name)
+    summary = compute_triage_summary(
+        samples_path,
+        triage_map=tmap,
+        expect_judge="llm_judge" in manifest.metrics,
+    )
+    return TriageSummaryResponse(
+        receipt_id=receipt_dir.name,
+        filter_counts=summary["filter_counts"],
+        tag_counts=summary["tag_counts"],
+        latency_threshold_ms=summary["latency_threshold_ms"],
+    )
+
+
+@router.post("/{receipt_id}/export-slice", response_model=SliceExportResponse)
+def export_receipt_slice_endpoint(
+    receipt_id: str,
+    payload: SliceExportRequest,
+    state: StateDep,
+) -> SliceExportResponse:
+    """Export filtered receipt samples as a validated Tier 1 BYOT task pack."""
+    receipt_dir = _resolve_receipt_dir(receipt_id, state)
+    samples_path = receipt_dir / "samples.jsonl"
+    if not samples_path.is_file():
+        raise HTTPException(status_code=404, detail="Receipt samples.jsonl not found.")
+
+    manifest = ReceiptManifest.model_validate_json(
+        (receipt_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    valid_filters: set[str] = {
+        "all",
+        "judge_pass_exact_fail",
+        "clinical_norm_rescue",
+        "truncated_thinking",
+        "latency_outlier",
+        "errors_only",
+        "tagged",
+    }
+    if payload.triage_filter not in valid_filters:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid triage_filter '{payload.triage_filter}'.",
+        )
+    tf_lit: SingleTriageFilter = payload.triage_filter  # type: ignore[assignment]
+    store = TriageStore(state.effective_cache_dir())
+    tmap = store.get_tags_for_receipt(receipt_dir.name)
+    page = stream_filtered_samples(
+        samples_path,
+        offset=0,
+        limit=None,
+        q=payload.q,
+        status=payload.status,
+        triage_filter=tf_lit,
+        tag=payload.tag,
+        triage_map=tmap,
+        expect_judge="llm_judge" in manifest.metrics,
+    )
+    selected = page.samples
+    if payload.sample_ids:
+        wanted = set(payload.sample_ids)
+        selected = [s for s in selected if s.sample_id in wanted]
+
+    try:
+        res = export_slice_as_byot_task(
+            samples=selected,
+            tasks_dir=state.config.tasks_dir,
+            slug=payload.slug,
+            source_receipt_ids=[receipt_dir.name],
+            triage_filter=payload.triage_filter,
+            failure_tags=[payload.tag] if payload.tag else (),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from None
+
+    ws = state.config.workspace_dir.resolve()
+    rel_task = (
+        res.task_path.relative_to(ws).as_posix()
+        if res.task_path.is_relative_to(ws)
+        else res.task_path.as_posix()
+    )
+    rel_ds = (
+        res.dataset_path.relative_to(ws).as_posix()
+        if res.dataset_path.is_relative_to(ws)
+        else res.dataset_path.as_posix()
+    )
+    return SliceExportResponse(
+        task_name=res.task_name,
+        task_path=rel_task,
+        dataset_path=rel_ds,
+        num_samples=res.num_samples,
+        output_type=res.output_type,
+        metrics=res.metrics,
     )
 
 

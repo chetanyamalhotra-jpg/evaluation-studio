@@ -1,4 +1,4 @@
-import { AlertTriangle, RefreshCw, RotateCw, Search, ShieldCheck, ShieldX } from "lucide-react";
+import { AlertTriangle, RefreshCw, RotateCw, Search, ShieldCheck, ShieldX, Tag } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import {
@@ -16,10 +16,33 @@ import type {
   MetricCoverageDiff,
   ReceiptDetailResponse,
   ReceiptListItem,
+  SampleTriageItem,
   ScoredSample,
+  SingleTriageFilter,
+  SliceExportResponse,
+  TriageSummaryResponse,
   VerifyReceiptResponse,
 } from "../types/evalStudio";
 import { formatDateTime, formatUsd, shortHash } from "../utils/format";
+
+const BUILTIN_TRIAGE_TAGS = [
+  "hallucination",
+  "formatting",
+  "omission",
+  "overclaiming",
+  "unit_error",
+  "reasoning_truncation",
+  "judge_disagreement",
+] as const;
+
+const TRIAGE_FILTER_OPTIONS: { id: SingleTriageFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "judge_pass_exact_fail", label: "Judge Pass / Exact Fail" },
+  { id: "clinical_norm_rescue", label: "Clinical Norm Rescue" },
+  { id: "truncated_thinking", label: "Truncated Thinking" },
+  { id: "latency_outlier", label: "Latency Outliers" },
+  { id: "errors_only", label: "Errors" },
+];
 
 export function ReceiptVaultPage() {
   const [receipts, setReceipts] = useState<ReceiptListItem[]>([]);
@@ -29,6 +52,16 @@ export function ReceiptVaultPage() {
   const [sampleTotal, setSampleTotal] = useState(0);
   const [sampleOffset, setSampleOffset] = useState(0);
   const [sampleStatus, setSampleStatus] = useState<"all" | "passed" | "failed" | "truncated">("all");
+  const [triageFilter, setTriageFilter] = useState<SingleTriageFilter>("all");
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [triageBySample, setTriageBySample] = useState<Record<string, SampleTriageItem>>({});
+  const [tagCounts, setTagCounts] = useState<Record<string, number>>({});
+  const [triageSummary, setTriageSummary] = useState<TriageSummaryResponse | null>(null);
+  const [sliceSlug, setSliceSlug] = useState("");
+  const [exportingSlice, setExportingSlice] = useState(false);
+  const [exportedSlice, setExportedSlice] = useState<SliceExportResponse | null>(null);
+  const [noteInput, setNoteInput] = useState("");
+  const [savingTriage, setSavingTriage] = useState(false);
   const [query, setQuery] = useState("");
   const [verifyResult, setVerifyResult] = useState<VerifyReceiptResponse | null>(null);
   const [drawerSample, setDrawerSample] = useState<ScoredSample | null>(null);
@@ -67,14 +100,24 @@ export function ReceiptVaultPage() {
   }, []);
 
   useEffect(() => {
+    setTriageFilter("all");
+    setSelectedTag(null);
+    setExportedSlice(null);
+  }, [selectedId]);
+
+  useEffect(() => {
     setSampleOffset(0);
-  }, [selectedId, query, sampleStatus]);
+  }, [selectedId, query, sampleStatus, triageFilter, selectedTag]);
 
   useEffect(() => {
     if (!selectedId) return;
     const controller = new AbortController();
     setVerifyResult(null);
     setRerunStatus(null);
+    const summaryPromise =
+      typeof api.getTriageSummary === "function"
+        ? api.getTriageSummary(selectedId, controller.signal).catch(() => null)
+        : Promise.resolve(null);
     Promise.all([
       api.getReceipt(selectedId, controller.signal),
       api.getReceiptSamples(
@@ -84,21 +127,110 @@ export function ReceiptVaultPage() {
           limit: 50,
           q: query || undefined,
           status: sampleStatus,
+          triage_filter: triageFilter,
+          tag: selectedTag || undefined,
         },
         controller.signal
       ),
+      summaryPromise,
     ])
-      .then(([d, s]) => {
+      .then(([d, s, summary]) => {
         setDetail(d);
         setSamples(s.samples);
         setSampleTotal(s.total);
+        setTriageBySample(s.triage_by_sample ?? {});
+        setTagCounts(s.tag_counts ?? summary?.tag_counts ?? {});
+        setTriageSummary(summary);
         setMetricDiff(d.manifest.metric_diff ?? null);
       })
       .catch((err: unknown) => {
         if (err instanceof Error && err.name !== "AbortError") setError(err.message);
       });
     return () => controller.abort();
-  }, [selectedId, query, sampleOffset, sampleStatus]);
+  }, [selectedId, query, sampleOffset, sampleStatus, triageFilter, selectedTag]);
+
+  const openSampleDrawer = (sample: ScoredSample) => {
+    setDrawerSample(sample);
+    setNoteInput(triageBySample[sample.sample_id]?.note ?? "");
+  };
+
+  const handleToggleTag = async (sampleId: string, tag: string) => {
+    if (!selectedId) return;
+    const current = triageBySample[sampleId];
+    const currentTags = current?.tags ?? [];
+    const nextTags = currentTags.includes(tag)
+      ? currentTags.filter((t) => t !== tag)
+      : [...currentTags, tag];
+    setSavingTriage(true);
+    setError(null);
+    try {
+      const res = await api.setSampleTriage(selectedId, sampleId, {
+        tags: nextTags,
+        note: noteInput,
+      });
+      setTriageBySample((prev) => {
+        const next = { ...prev };
+        if (res.triage) {
+          next[sampleId] = res.triage;
+        } else {
+          delete next[sampleId];
+        }
+        return next;
+      });
+      setTagCounts(res.tag_counts);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to save sample triage.");
+    } finally {
+      setSavingTriage(false);
+    }
+  };
+
+  const handleSaveNote = async (sampleId: string) => {
+    if (!selectedId) return;
+    const currentTags = triageBySample[sampleId]?.tags ?? [];
+    setSavingTriage(true);
+    setError(null);
+    try {
+      const res = await api.setSampleTriage(selectedId, sampleId, {
+        tags: currentTags,
+        note: noteInput,
+      });
+      setTriageBySample((prev) => {
+        const next = { ...prev };
+        if (res.triage) {
+          next[sampleId] = res.triage;
+        } else {
+          delete next[sampleId];
+        }
+        return next;
+      });
+      setTagCounts(res.tag_counts);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to save reviewer note.");
+    } finally {
+      setSavingTriage(false);
+    }
+  };
+
+  const handleExportSlice = async () => {
+    if (!selectedId) return;
+    setExportingSlice(true);
+    setError(null);
+    try {
+      const res = await api.exportReceiptSlice(selectedId, {
+        slug: sliceSlug.trim() || `${selectedId}_${triageFilter}`,
+        triage_filter: triageFilter,
+        tag: selectedTag || undefined,
+        q: query || undefined,
+        status: sampleStatus,
+      });
+      setExportedSlice(res);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to export slice as BYOT task.");
+    } finally {
+      setExportingSlice(false);
+    }
+  };
 
   const toggleRescoreFilter = (name: string) => {
     setRescoreFilters((prev) =>
@@ -598,6 +730,102 @@ export function ReceiptVaultPage() {
                   </div>
                 }
               >
+                <div
+                  className="space-y-3 border-b px-5 py-3"
+                  style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {TRIAGE_FILTER_OPTIONS.map((opt) => {
+                      const active = triageFilter === opt.id && !selectedTag;
+                      const count = triageSummary?.filter_counts?.[opt.id];
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setTriageFilter(opt.id);
+                            setSelectedTag(null);
+                          }}
+                          className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 font-medium"
+                          style={{
+                            borderColor: active ? "var(--accent-cyan)" : "var(--border-subtle)",
+                            backgroundColor: active ? "var(--bg-selected)" : "var(--bg-surface)",
+                            color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
+                          }}
+                        >
+                          {opt.label}
+                          {count !== undefined ? ` (${count})` : ""}
+                        </button>
+                      );
+                    })}
+                    {Object.entries(tagCounts).map(([tagName, cnt]) => {
+                      const active = triageFilter === "tagged" && selectedTag === tagName;
+                      return (
+                        <button
+                          key={tagName}
+                          type="button"
+                          onClick={() => {
+                            setTriageFilter("tagged");
+                            setSelectedTag(tagName);
+                          }}
+                          className="telemetry-transition text-ui-sm font-mono-num inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 font-medium"
+                          style={{
+                            borderColor: active ? "var(--accent-amber)" : "var(--border-subtle)",
+                            backgroundColor: active ? "var(--bg-selected)" : "var(--bg-surface)",
+                            color: active ? "var(--accent-amber)" : "var(--text-secondary)",
+                          }}
+                        >
+                          <Tag className="h-3.5 w-3.5" />
+                          {tagName} ({cnt})
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        aria-label="BYOT slice task slug"
+                        value={sliceSlug}
+                        onChange={(e) => setSliceSlug(e.target.value)}
+                        placeholder="Optional task slug (e.g. unit-errors)"
+                        className="input-control py-1 px-2.5 text-ui-sm"
+                      />
+                      <button
+                        type="button"
+                        disabled={exportingSlice || sampleTotal === 0}
+                        onClick={() => void handleExportSlice()}
+                        className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-3 py-1 font-semibold disabled:cursor-not-allowed disabled:opacity-40"
+                        style={{
+                          borderColor: "var(--accent-cyan)",
+                          color: "var(--accent-cyan)",
+                        }}
+                      >
+                        {exportingSlice ? "Exporting..." : "Export slice as BYOT task"}
+                      </button>
+                    </div>
+                    {exportedSlice && (
+                      <div className="text-ui-sm flex flex-wrap items-center gap-3">
+                        <span className="font-mono-num" style={{ color: "var(--accent-emerald)" }}>
+                          Exported {exportedSlice.task_name} ({exportedSlice.num_samples} items)
+                        </span>
+                        <a
+                          href="/tests"
+                          className="font-semibold underline"
+                          style={{ color: "var(--accent-cyan)" }}
+                        >
+                          Open in Tests
+                        </a>
+                        <a
+                          href="/run"
+                          className="font-semibold underline"
+                          style={{ color: "var(--accent-cyan)" }}
+                        >
+                          Launch Run
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                </div>
                 <div className="max-h-96 overflow-y-auto">
                   <table className="text-ui-sm w-full text-left">
                     <thead>
@@ -611,6 +839,9 @@ export function ReceiptVaultPage() {
                         <th className="px-4 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
                           Target
                         </th>
+                        <th className="px-4 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
+                          Tags
+                        </th>
                         <th
                           className="px-5 py-3 text-right font-medium"
                           style={{ color: "var(--text-secondary)" }}
@@ -620,23 +851,46 @@ export function ReceiptVaultPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                      {samples.map((s) => (
-                        <tr
-                          key={s.sample_id}
-                          onClick={() => setDrawerSample(s)}
-                          className="cursor-pointer hover:bg-[var(--bg-elevated)]"
-                        >
-                          <td className="font-mono-num px-5 py-3">{s.sample_id}</td>
-                          <td className="max-w-xs truncate px-4 py-3">{s.input_text}</td>
-                          <td className="font-mono-num px-4 py-3">{String(s.target)}</td>
-                          <td
-                            className="font-mono-num max-w-xs truncate px-5 py-3 text-right"
-                            style={{ color: "var(--accent-cyan)" }}
+                      {samples.map((s) => {
+                        const itemTags = triageBySample[s.sample_id]?.tags ?? [];
+                        return (
+                          <tr
+                            key={s.sample_id}
+                            onClick={() => openSampleDrawer(s)}
+                            className="cursor-pointer hover:bg-[var(--bg-elevated)]"
                           >
-                            {s.raw_responses[0]?.text ?? "--"}
-                          </td>
-                        </tr>
-                      ))}
+                            <td className="font-mono-num px-5 py-3">{s.sample_id}</td>
+                            <td className="max-w-xs truncate px-4 py-3">{s.input_text}</td>
+                            <td className="font-mono-num px-4 py-3">{String(s.target)}</td>
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap gap-1">
+                                {itemTags.length === 0 ? (
+                                  <span style={{ color: "var(--text-muted)" }}>--</span>
+                                ) : (
+                                  itemTags.map((tg) => (
+                                    <span
+                                      key={tg}
+                                      className="font-mono-num text-ui-sm rounded border px-1.5 py-0.5"
+                                      style={{
+                                        borderColor: "var(--accent-amber)",
+                                        color: "var(--accent-amber)",
+                                      }}
+                                    >
+                                      {tg}
+                                    </span>
+                                  ))
+                                )}
+                              </div>
+                            </td>
+                            <td
+                              className="font-mono-num max-w-xs truncate px-5 py-3 text-right"
+                              style={{ color: "var(--accent-cyan)" }}
+                            >
+                              {s.raw_responses[0]?.text ?? "--"}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -684,6 +938,55 @@ export function ReceiptVaultPage() {
       >
         {drawerSample && (
           <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+            <div className="space-y-3 p-5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-ui-base font-semibold">Failure triage & reviewer notes</p>
+                {savingTriage && (
+                  <span className="text-ui-sm" style={{ color: "var(--text-muted)" }}>
+                    Saving...
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {BUILTIN_TRIAGE_TAGS.map((tg) => {
+                  const active = (triageBySample[drawerSample.sample_id]?.tags ?? []).includes(tg);
+                  return (
+                    <button
+                      key={tg}
+                      type="button"
+                      disabled={savingTriage}
+                      onClick={() => void handleToggleTag(drawerSample.sample_id, tg)}
+                      className="telemetry-transition text-ui-sm font-mono-num cursor-pointer rounded-md border px-2.5 py-1 font-medium disabled:opacity-50"
+                      style={{
+                        borderColor: active ? "var(--accent-amber)" : "var(--border-subtle)",
+                        backgroundColor: active ? "var(--bg-selected)" : "var(--bg-surface)",
+                        color: active ? "var(--accent-amber)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {tg}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  aria-label="Reviewer note"
+                  value={noteInput}
+                  onChange={(e) => setNoteInput(e.target.value)}
+                  placeholder="Add concise reviewer note..."
+                  className="input-control flex-1 py-1.5 px-3 text-ui-sm"
+                />
+                <button
+                  type="button"
+                  disabled={savingTriage}
+                  onClick={() => void handleSaveNote(drawerSample.sample_id)}
+                  className="telemetry-transition text-ui-sm cursor-pointer rounded-md px-3 py-1.5 font-semibold disabled:opacity-50"
+                  style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
+                >
+                  Save note
+                </button>
+              </div>
+            </div>
             <CodeBlock
               code={drawerSample.input_text || "(empty)"}
               title="Input prompt"

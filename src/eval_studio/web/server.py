@@ -192,12 +192,10 @@ def _mount_optional_router(app: FastAPI, module_path: str) -> None:
         if exc.name == module_path:
             return
         raise
-    router = getattr(mod, "router", None)
-    if router is not None:
-        app.include_router(router)
-    extra_router = getattr(mod, "tasks_router", None)
-    if extra_router is not None:
-        app.include_router(extra_router)
+    for attr_name in ("router", "tasks_router", "compare_router"):
+        extra_router = getattr(mod, attr_name, None)
+        if extra_router is not None:
+            app.include_router(extra_router)
 
 
 @contextlib.asynccontextmanager
@@ -380,6 +378,7 @@ def create_app(
     # M3 routers (mounted automatically when implemented)
     _mount_optional_router(app, "eval_studio.web.routes_runs")
     _mount_optional_router(app, "eval_studio.web.routes_receipts")
+    _mount_optional_router(app, "eval_studio.web.routes_exports")
 
     @app.api_route(
         "/{full_path:path}",

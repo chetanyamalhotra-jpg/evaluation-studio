@@ -1020,6 +1020,205 @@ def cmd_discover(
     console.print(f"Discovered {reachable_count}/{len(endpoints)} local inference server(s).")
 
 
+@app.command("export")
+def cmd_export(
+    receipts: Annotated[
+        list[Path],
+        typer.Option("--receipts", help="One or more Portable Eval Receipt directories."),
+    ],
+    fmt: Annotated[
+        str,
+        typer.Option("--format", "-f", help="Export format: html | latex | markdown | zip."),
+    ] = "html",
+    out: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Destination file path for the deliverable."),
+    ] = Path("evaluation-studio-report.html"),
+    baseline: Annotated[
+        str | None,
+        typer.Option("--baseline", help="Optional baseline receipt ID or run_id."),
+    ] = None,
+    include_unreportable: Annotated[
+        bool,
+        typer.Option(
+            "--include-unreportable",
+            help="Include selection-biased metric-rerun receipts (marked exploratory).",
+        ),
+    ] = False,
+) -> None:
+    """Export publication tables, offline HTML report, or OSF reproducibility ZIP bundle."""
+    from eval_studio.exports import (
+        build_comparison_tables,
+        build_reproducibility_bundle,
+        build_standalone_html_report,
+    )
+
+    cleaned_fmt = fmt.strip().lower()
+    if cleaned_fmt not in {"html", "latex", "markdown", "zip"}:
+        console.print(
+            f"[bold red]ERROR:[/bold red] Invalid --format '{fmt}'. "
+            "Expected one of: html, latex, markdown, zip."
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if cleaned_fmt == "html":
+            html_str = build_standalone_html_report(
+                receipts,
+                baseline_id=baseline,
+                include_unreportable=include_unreportable,
+            )
+            out.write_text(html_str, encoding="utf-8")
+        elif cleaned_fmt in {"latex", "markdown"}:
+            res = build_comparison_tables(
+                receipts,
+                baseline_id=baseline,
+                include_unreportable=include_unreportable,
+            )
+            content = res.latex if cleaned_fmt == "latex" else res.markdown
+            out.write_text(content, encoding="utf-8")
+            for w in res.warnings:
+                console.print(f"[bold yellow]WARNING:[/bold yellow] {escape(w)}")
+        else:
+            build_reproducibility_bundle(
+                receipts,
+                out_zip_path=out,
+                baseline_id=baseline,
+                include_unreportable=include_unreportable,
+            )
+        console.print(f"[bold green]EXPORTED ({cleaned_fmt}):[/bold green] {out}")
+    except Exception as exc:
+        console.print(f"[bold red]ERROR:[/bold red] {escape(redact_secrets(str(exc)))}")
+        raise typer.Exit(code=1) from None
+
+
+triage_app = typer.Typer(
+    name="triage",
+    help="Annotate failed samples and export filtered triage slices as BYOT packs.",
+    no_args_is_help=True,
+)
+app.add_typer(triage_app, name="triage")
+
+
+@triage_app.command("tag")
+def cmd_triage_tag(
+    receipt: Annotated[Path, typer.Option("--receipt", help="Receipt directory or receipt ID.")],
+    sample_id: Annotated[str, typer.Option("--sample-id", help="Target sample ID.")],
+    tag: Annotated[
+        list[str] | None,
+        typer.Option("--tag", help="Failure tag(s) to assign (pass multiple times)."),
+    ] = None,
+    note: Annotated[str, typer.Option("--note", help="Optional reviewer note.")] = "",
+) -> None:
+    """Assign or clear failure triage tags and notes for a sample."""
+    from eval_studio.cache.triage_store import TriageStore
+
+    try:
+        store = TriageStore()
+        rid = receipt.name if receipt.exists() else str(receipt)
+        rec = store.set_sample_triage(rid, sample_id, tags=tag or [], note=note)
+        if rec is None:
+            console.print(f"[bold yellow]CLEARED:[/bold yellow] {rid} / {sample_id}")
+        else:
+            console.print(
+                f"[bold green]TAGGED:[/bold green] {rid} / {sample_id} -> "
+                f"{', '.join(rec.tags) or '(note only)'}"
+            )
+    except Exception as exc:
+        console.print(f"[bold red]ERROR:[/bold red] {escape(redact_secrets(str(exc)))}")
+        raise typer.Exit(code=1) from None
+
+
+@triage_app.command("list")
+def cmd_triage_list(
+    receipt: Annotated[Path, typer.Option("--receipt", help="Receipt directory or receipt ID.")],
+) -> None:
+    """List saved failure triage annotations for a receipt."""
+    from eval_studio.cache.triage_store import TriageStore
+
+    store = TriageStore()
+    rid = receipt.name if receipt.exists() else str(receipt)
+    records = store.get_tags_for_receipt(rid)
+    if not records:
+        console.print(f"No triage annotations found for {rid}.")
+        return
+    for sid, rec in records.items():
+        console.print(
+            f"[cyan]{escape(sid)}[/cyan]: tags=\\[{escape(', '.join(rec.tags))}\\] "
+            f"note={escape(rec.note)}"
+        )
+
+
+@triage_app.command("export-slice")
+def cmd_triage_export_slice(
+    receipt: Annotated[Path, typer.Option("--receipt", help="Source receipt directory.")],
+    slug: Annotated[str, typer.Option("--slug", help="Output task slug under --tasks-dir.")],
+    triage_filter: Annotated[
+        str,
+        typer.Option(
+            "--filter",
+            help=(
+                "Triage filter: all|judge_pass_exact_fail|clinical_norm_rescue|"
+                "truncated_thinking|latency_outlier|errors_only|tagged"
+            ),
+        ),
+    ] = "all",
+    tag: Annotated[
+        str | None, typer.Option("--tag", help="Optional tag filter when --filter tagged.")
+    ] = None,
+    tasks_dir: Annotated[
+        Path, typer.Option("--tasks-dir", help="Target tasks workspace directory.")
+    ] = Path("tasks"),
+) -> None:
+    """Export a triage-filtered receipt slice as a runnable Tier 1 BYOT task pack."""
+    from eval_studio.cache.triage_store import TriageStore
+    from eval_studio.receipts.triage import SingleTriageFilter, stream_filtered_samples
+    from eval_studio.tasks.slice_export import export_slice_as_byot_task
+
+    try:
+        samples_path = receipt / "samples.jsonl"
+        if not samples_path.is_file():
+            raise FileNotFoundError(f"Missing samples.jsonl in {receipt}")
+        store = TriageStore()
+        tmap = store.get_tags_for_receipt(receipt.name)
+        valid_filters = {
+            "all",
+            "judge_pass_exact_fail",
+            "clinical_norm_rescue",
+            "truncated_thinking",
+            "latency_outlier",
+            "errors_only",
+            "tagged",
+        }
+        if triage_filter not in valid_filters:
+            raise ValueError(f"Invalid triage filter '{triage_filter}'.")
+        tf_lit: SingleTriageFilter = triage_filter  # type: ignore[assignment]
+        page = stream_filtered_samples(
+            samples_path,
+            offset=0,
+            limit=None,
+            triage_filter=tf_lit,
+            tag=tag,
+            triage_map=tmap,
+        )
+        res = export_slice_as_byot_task(
+            samples=page.samples,
+            tasks_dir=tasks_dir,
+            slug=slug,
+            source_receipt_ids=[receipt.name],
+            triage_filter=triage_filter,
+            failure_tags=[tag] if tag else (),
+        )
+        console.print(
+            f"[bold green]SLICE EXPORTED:[/bold green] {res.task_name} "
+            f"({res.num_samples} samples) -> {res.task_path}"
+        )
+    except Exception as exc:
+        console.print(f"[bold red]ERROR:[/bold red] {escape(redact_secrets(str(exc)))}")
+        raise typer.Exit(code=1) from None
+
+
 def main() -> None:
     """Console script entry point."""
     app()

@@ -6,8 +6,11 @@ import type {
   CalibrateResponse,
   CompareRequest,
   CompareResponse,
+  CompareSliceExportRequest,
   CostEstimateResponse,
   DeleteKeyResponse,
+  ExportDeliverableRequest,
+  ExportTablesResponse,
   HealthResponse,
   KeyDeleteStorage,
   LocalDiscoveryResponse,
@@ -48,11 +51,16 @@ import type {
   RunStartedEvent,
   RunStatusResponse,
   SampleScoredEvent,
+  SampleTriageRequest,
+  SampleTriageResponse,
   SaveKeyRequest,
   SaveKeyResponse,
   SaveTaskRequest,
   SaveTaskResponse,
   SecretRole,
+  SingleTriageFilter,
+  SliceExportRequest,
+  SliceExportResponse,
   StartersListResponse,
   SubtaskStartedEvent,
   TaskDetailResponse,
@@ -61,6 +69,7 @@ import type {
   TasksListResponse,
   TestConnectionRequest,
   TestConnectionResponse,
+  TriageSummaryResponse,
   UploadDatasetResponse,
   ValidateTaskRequest,
   ValidateTaskResponse,
@@ -157,6 +166,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     return undefined as T;
   }
   return (await res.json()) as T;
+}
+
+async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
+  const headers = new Headers(init?.headers);
+  const body = init?.body;
+  if (typeof body === "string" && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (MUTATING_METHODS.has(method) && !headers.has("X-Eval-Studio-Token")) {
+    const token = getSessionToken();
+    if (token) {
+      headers.set("X-Eval-Studio-Token", token);
+    }
+  }
+  const res = await fetch(path, { ...init, headers });
+  if (!res.ok) {
+    const detail = await parseErrorDetail(res);
+    throw new ApiError(res.status, detail, path);
+  }
+  return res.blob();
 }
 
 async function uploadMultipart<T>(
@@ -590,6 +620,8 @@ export const api = {
       limit?: number;
       q?: string;
       status?: "all" | "passed" | "failed" | "truncated";
+      triage_filter?: SingleTriageFilter;
+      tag?: string;
     },
     signal?: AbortSignal
   ) =>
@@ -597,6 +629,54 @@ export const api = {
       withQuery(`/api/receipts/${encodeURIComponent(receiptId)}/samples`, params),
       { signal }
     ),
+
+  setSampleTriage: (receiptId: string, sampleId: string, payload: SampleTriageRequest) =>
+    request<SampleTriageResponse>(
+      `/api/receipts/${encodeURIComponent(receiptId)}/samples/${encodeURIComponent(sampleId)}/triage`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getTriageSummary: (receiptId: string, signal?: AbortSignal) =>
+    request<TriageSummaryResponse>(
+      `/api/receipts/${encodeURIComponent(receiptId)}/triage/summary`,
+      { signal }
+    ),
+
+  exportReceiptSlice: (receiptId: string, payload: SliceExportRequest) =>
+    request<SliceExportResponse>(
+      `/api/receipts/${encodeURIComponent(receiptId)}/export-slice`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  exportCompareSlice: (payload: CompareSliceExportRequest) =>
+    request<SliceExportResponse>("/api/compare/export-slice", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  exportTables: (payload: ExportDeliverableRequest) =>
+    request<ExportTablesResponse>("/api/exports/tables", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  downloadHtmlReport: (payload: ExportDeliverableRequest) =>
+    requestBlob("/api/exports/html", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  downloadReproducibilityBundle: (payload: ExportDeliverableRequest) =>
+    requestBlob("/api/exports/bundle", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   discoverLocalEndpoints: (signal?: AbortSignal) =>
     request<LocalDiscoveryResponse>("/api/byok/discover-local", { signal }),

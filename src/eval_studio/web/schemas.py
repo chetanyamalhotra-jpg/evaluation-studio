@@ -677,6 +677,106 @@ class ReceiptSamplesResponse(BaseModel):
     offset: int
     limit: int
     samples: list[dict[str, Any]]
+    triage_by_sample: dict[str, SampleTriageItem] = Field(default_factory=dict)
+    tag_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class SampleTriageItem(BaseModel):
+    """Persistent triage tags and reviewer note for a single sample."""
+
+    receipt_id: str
+    sample_id: str
+    tags: list[str] = Field(default_factory=list)
+    note: str = ""
+    updated_at_utc: str
+
+
+class SampleTriageRequest(BaseModel):
+    """Request to upsert or clear failure tags and note for a sample."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tags: list[str] = Field(default_factory=list)
+    note: str = ""
+
+
+class SampleTriageResponse(BaseModel):
+    """Result of updating a sample's triage annotation."""
+
+    receipt_id: str
+    sample_id: str
+    triage: SampleTriageItem | None = None
+    tag_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class TriageSummaryResponse(BaseModel):
+    """Per-filter and per-tag counts for a receipt."""
+
+    receipt_id: str
+    filter_counts: dict[str, int]
+    tag_counts: dict[str, int]
+    latency_threshold_ms: float | None = None
+
+
+class SliceExportRequest(BaseModel):
+    """Request to export a triage-filtered receipt slice as a Tier 1 BYOT task pack."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(min_length=1)
+    triage_filter: str = "all"
+    tag: str | None = None
+    q: str | None = None
+    status: Literal["all", "passed", "failed", "truncated"] = "all"
+    sample_ids: list[str] | None = None
+
+
+class CompareSliceExportRequest(BaseModel):
+    """Request to export a pairwise comparison disagreement slice as a Tier 1 BYOT task."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    baseline_id: str = Field(min_length=1)
+    challenger_id: str = Field(min_length=1)
+    slug: str = Field(min_length=1)
+    metric: str | None = None
+    pairwise_filter: Literal[
+        "all", "model_a_won", "model_b_won", "both_failed", "disagreements"
+    ] = "disagreements"
+    tag: str | None = None
+
+
+class SliceExportResponse(BaseModel):
+    """Result of exporting a triage slice as a runnable Tier 1 BYOT pack."""
+
+    task_name: str
+    task_path: str
+    dataset_path: str
+    num_samples: int
+    output_type: str
+    metrics: list[str]
+
+
+class ExportDeliverableRequest(BaseModel):
+    """Request payload for tables, standalone HTML report, or OSF ZIP bundle."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    receipt_ids: list[str] = Field(min_length=1)
+    baseline_id: str | None = None
+    metrics: list[str] | None = None
+    include_unreportable: bool = False
+
+
+class ExportTablesResponse(BaseModel):
+    """Rendered Markdown and booktabs LaTeX comparison tables."""
+
+    markdown: str
+    latex: str
+    warnings: list[str] = Field(default_factory=list)
+    included_receipt_ids: list[str] = Field(default_factory=list)
+    excluded_unreportable_ids: list[str] = Field(default_factory=list)
+    primary_metric: str
 
 
 class VerifyReceiptResponse(BaseModel):

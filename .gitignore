@@ -23,7 +23,7 @@ secrets.toml
 *.sqlite
 *.sqlite3
 .eval_cache/
-receipts/
+/receipts/
 uploads/
 *.zip
 

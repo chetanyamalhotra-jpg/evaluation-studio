@@ -861,6 +861,8 @@ export interface ReceiptSamplesResponse {
   offset: number;
   limit: number;
   samples: ScoredSample[];
+  triage_by_sample?: Record<string, SampleTriageItem>;
+  tag_counts?: Record<string, number>;
 }
 
 export interface VerifyReceiptResponse {
@@ -1042,4 +1044,90 @@ export interface TaskImportResponse {
   source: string;
   output_type: string;
   metrics: string[];
+}
+
+export type SingleTriageFilter =
+  | "all"
+  | "judge_pass_exact_fail"
+  | "clinical_norm_rescue"
+  | "truncated_thinking"
+  | "latency_outlier"
+  | "errors_only"
+  | "tagged";
+
+export type PairwiseTriageFilter =
+  | "all"
+  | "model_a_won"
+  | "model_b_won"
+  | "both_failed"
+  | "disagreements";
+
+export interface SampleTriageItem {
+  receipt_id: string;
+  sample_id: string;
+  tags: string[];
+  note: string;
+  updated_at_utc: string;
+}
+
+export interface SampleTriageRequest {
+  tags: string[];
+  note: string;
+}
+
+export interface SampleTriageResponse {
+  receipt_id: string;
+  sample_id: string;
+  triage: SampleTriageItem | null;
+  tag_counts: Record<string, number>;
+}
+
+export interface TriageSummaryResponse {
+  receipt_id: string;
+  filter_counts: Record<string, number>;
+  tag_counts: Record<string, number>;
+  latency_threshold_ms?: number | null;
+}
+
+export interface SliceExportRequest {
+  slug: string;
+  triage_filter: SingleTriageFilter;
+  tag?: string | null;
+  q?: string | null;
+  status?: "all" | "passed" | "failed" | "truncated";
+  sample_ids?: string[] | null;
+}
+
+export interface CompareSliceExportRequest {
+  baseline_id: string;
+  challenger_id: string;
+  slug: string;
+  metric?: string | null;
+  pairwise_filter: PairwiseTriageFilter;
+  tag?: string | null;
+}
+
+export interface SliceExportResponse {
+  task_name: string;
+  task_path: string;
+  dataset_path: string;
+  num_samples: number;
+  output_type: string;
+  metrics: string[];
+}
+
+export interface ExportDeliverableRequest {
+  receipt_ids: string[];
+  baseline_id?: string | null;
+  metrics?: string[] | null;
+  include_unreportable?: boolean;
+}
+
+export interface ExportTablesResponse {
+  markdown: string;
+  latex: string;
+  warnings: string[];
+  included_receipt_ids: string[];
+  excluded_unreportable_ids: string[];
+  primary_metric: string;
 }
