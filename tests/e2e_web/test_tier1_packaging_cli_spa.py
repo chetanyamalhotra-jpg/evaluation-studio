@@ -195,7 +195,7 @@ def test_t1_hlt_01_health_endpoint_contract(client: Any) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["version"] == "0.1.0"
+    assert body["version"] == "0.2.0"
     assert isinstance(body["pdf_available"], bool)
     assert isinstance(body["static_ready"], bool)
 

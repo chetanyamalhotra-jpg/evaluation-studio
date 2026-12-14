@@ -25,7 +25,7 @@ from eval_studio.core.runner import (
 )
 from eval_studio.core.schema import ScoredSample
 from eval_studio.gateway.base import InferenceGateway
-from eval_studio.gateway.cost import CostBudgetExceededError
+from eval_studio.gateway.cost import CostBudgetExceededError, CostGuard
 from eval_studio.gateway.http import HttpBYOKGateway
 from eval_studio.gateway.mock import MockGateway
 from eval_studio.gateway.secrets import SecretRole, redact_secrets
@@ -649,6 +649,10 @@ def cmd_compile_paper(
     paper: Annotated[
         Path | None, typer.Argument(help="Path to a PDF or Markdown scientific paper.")
     ] = None,
+    paper_opt: Annotated[
+        Path | None,
+        typer.Option("--paper", help="Optional flag alias for paper path."),
+    ] = None,
     source: Annotated[
         str | None,
         typer.Option(
@@ -671,6 +675,10 @@ def cmd_compile_paper(
         str,
         typer.Option("--model", help="Extraction backend: heuristic, mock, or http-byok."),
     ] = "heuristic",
+    model_id: Annotated[
+        str | None,
+        typer.Option("--model-id", help="Optional alias for --extractor-model."),
+    ] = None,
     base_url: Annotated[
         str | None, typer.Option("--base-url", help="Optional HTTP base URL for extractor.")
     ] = None,
@@ -687,6 +695,13 @@ def cmd_compile_paper(
     verifier_model: Annotated[
         str, typer.Option("--verifier-model", help="Stage 2 answerability verifier model ID.")
     ] = "mock-verifier",
+    max_cost_usd: Annotated[
+        float | None,
+        typer.Option(
+            "--max-cost-usd",
+            help="Optional hard USD spend cap for extraction + verification.",
+        ),
+    ] = None,
 ) -> None:
     """Run two-stage BYOP extraction, answerability verification, and SHA-256 locking."""
     try:
@@ -719,6 +734,8 @@ def cmd_compile_paper(
                 )
         elif source_spec:
             paper_path = Path(source_spec)
+        elif paper_opt is not None:
+            paper_path = paper_opt
         elif paper is not None:
             paper_path = paper
         else:
@@ -727,17 +744,24 @@ def cmd_compile_paper(
             )
             raise typer.Exit(code=2)
 
+        eff_extractor_model = (
+            model_id if (model_id and extractor_model == "mock-extractor") else extractor_model
+        )
+        compile_guard = CostGuard(max_cost_usd=max_cost_usd) if max_cost_usd is not None else None
+        out_path = output / "compiled_suite.yaml" if not output.suffix else output
+
         extractor_gw: InferenceGateway | None = None
         verifier_gw: InferenceGateway | None = None
 
         if model == "mock":
-            extractor_gw = MockGateway(model_id=extractor_model, compiler_mode="mixed")
+            extractor_gw = MockGateway(model_id=eff_extractor_model, compiler_mode="mixed")
         elif model == "http-byok" or base_url is not None or provider is not None:
             extractor_gw = HttpBYOKGateway(
-                model_id=extractor_model,
+                model_id=eff_extractor_model,
                 base_url=base_url,
                 provider=provider,
                 role=SecretRole.EXTRACTOR,
+                cost_guard=compile_guard,
             )
             if verifier_model != "mock-verifier" or verifier_base_url is not None:
                 verifier_gw = HttpBYOKGateway(
@@ -745,9 +769,10 @@ def cmd_compile_paper(
                     base_url=verifier_base_url or base_url,
                     provider=provider,
                     role=SecretRole.JUDGE,
+                    cost_guard=compile_guard,
                 )
 
-        extractor = PaperExtractor(extractor_model=extractor_model, gateway=extractor_gw)
+        extractor = PaperExtractor(extractor_model=eff_extractor_model, gateway=extractor_gw)
         extraction_mode_lit: Literal["mode_a", "mode_b"] = (
             "mode_b" if mode_norm == "mode_b" else "mode_a"
         )
@@ -760,7 +785,7 @@ def cmd_compile_paper(
             paper_path,
             items=candidates,
             suite_name=f"byop_{paper_path.stem}",
-            extractor_model=extractor_model,
+            extractor_model=eff_extractor_model,
             verifier_model=verifier_model,
             extraction_mode=mode_norm,
             verifier_gateway=verifier_gw,
@@ -771,10 +796,15 @@ def cmd_compile_paper(
                 "answerability verification gate."
             )
             raise typer.Exit(code=1)
-        write_compiled_pack(suite, output)
+        write_compiled_pack(suite, out_path)
+        spend_note = (
+            f", spent_usd=${compile_guard.spent_usd:.6f}"
+            if compile_guard is not None
+            else ""
+        )
         console.print(
-            f"[bold green]COMPILED:[/bold green] {len(suite.items)} approved items -> {output} "
-            f"(suite_sha256={suite.suite_sha256[:12]}...)"
+            f"[bold green]COMPILED:[/bold green] {len(suite.items)} approved items -> {out_path} "
+            f"(suite_sha256={suite.suite_sha256[:12]}...{spend_note})"
         )
     except typer.Exit:
         raise

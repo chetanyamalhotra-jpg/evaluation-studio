@@ -943,12 +943,22 @@ class PaperExtractor:
                         total_chunks=total_chunks,
                         chunk_text=chunk,
                     ),
+                    generation_kwargs={
+                        "max_tokens": 4096,
+                        "reasoning_effort": "low",
+                        "temperature": 0.0,
+                    },
                 )
                 for idx, chunk in enumerate(chunks, start=1)
             ]
             responses = self.gateway.generate_until(chunk_reqs)
             all_items: list[ExtractedItem] = []
             for resp in responses:
+                if resp.thinking_truncated and not (resp.text or "").strip():
+                    raise ValueError(
+                        "Stage 1 extractor exhausted max_tokens inside reasoning trace "
+                        "(thinking_truncated=True); increase max_tokens or lower reasoning_effort."
+                    )
                 for item in _parse_gateway_items(resp.text or ""):
                     all_items.append(
                         item.model_copy(

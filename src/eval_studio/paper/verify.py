@@ -147,6 +147,11 @@ class AnswerabilityVerifier:
                 task_name="byop_verify",
                 output_type=OutputType.GENERATE_UNTIL,
                 context=prompt,
+                generation_kwargs={
+                    "max_tokens": 2048,
+                    "reasoning_effort": "low",
+                    "temperature": 0.0,
+                },
             )
             try:
                 resp = self.gateway.generate_until([req])[0]

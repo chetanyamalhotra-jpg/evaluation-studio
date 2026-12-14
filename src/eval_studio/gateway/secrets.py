@@ -41,8 +41,16 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
     re.compile(r"sk_[A-Za-z0-9_-]{12,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{16,}"),
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{12,}"),
-    re.compile(r"(?i)(?:api-subscription-key|x-api-key|x-goog-api-key|authorization)\s*[:=]\s*['\"]?[^\s,;'\"]+['\"]?"),
+    re.compile(r"(?i)bearer\s+(?!\(optional\)|\[REDACTED_SECRET\])[A-Za-z0-9._-]{12,}"),
+    re.compile(
+        r"(?i)(?:api-subscription-key|x-api-key|x-goog-api-key)\s*[:=]\s*['\"]?"
+        r"(?!\(optional\)|\[REDACTED_SECRET\])[^\s,;'\"]+['\"]?"
+    ),
+    re.compile(
+        r"(?i)authorization\s*[:=]\s*['\"]?"
+        r"(?:bearer\s+(?!\(optional\)|\[REDACTED_SECRET\])[A-Za-z0-9._\-/+=]{8,}|"
+        r"(?!bearer\b|\(optional\)|\[REDACTED_SECRET\])[^\s,;'\"]{8,})['\"]?"
+    ),
     re.compile(r"(?i)([?&](?:key|api_key|apikey|token|access_token)=)([^&\s]+)"),
 )
 

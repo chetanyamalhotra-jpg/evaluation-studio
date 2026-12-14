@@ -5,31 +5,101 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  lint-type-test:
+  python-ci:
+    name: Python CI (Py ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
-
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Install slim core + dev extras
+          cache: pip
+      - name: Install package with dev and web extras
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-
+          pip install -e ".[dev,web]"
       - name: Lint with ruff
         run: ruff check src tests
-
-      - name: Type-check with mypy
+      - name: Type-check with strict mypy
         run: mypy src
+      - name: Run offline test suite
+        run: pytest -m "not gpu and not docker and not live_api" -q
 
-      - name: Run offline CPU test suite
-        run: pytest -m "not gpu and not docker and not live_api"
+  frontend-ci:
+    name: Frontend CI (Node 20)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Enforce UI design invariants
+        working-directory: .
+        run: |
+          python - <<'EOF'
+          import pathlib, re, sys
+          pattern = re.compile(r"text-xs\b|text-\[1[012]px\]|violet-|purple-|rounded-full|transition-all|—")
+          targets = [pathlib.Path("web/index.html")] + list(pathlib.Path("web/src").rglob("*.ts")) + list(pathlib.Path("web/src").rglob("*.tsx"))
+          violations = []
+          for p in targets:
+              text = p.read_text(encoding="utf-8")
+              for m in pattern.finditer(text):
+                  line_no = text[:m.start()].count("\n") + 1
+                  violations.append(f"{p}:{line_no}: {m.group(0)}")
+          if violations:
+              print("Design invariant violations found:\n" + "\n".join(violations))
+              sys.exit(1)
+          print(f"Design invariants clean across {len(targets)} files.")
+          EOF
+      - name: TypeScript check
+        run: npm run typecheck
+      - name: Vitest suite
+        run: npm run test
+      - name: Production Vite build
+        run: npm run build
+
+  package-smoke:
+    name: Wheel Package Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Build wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist/
+      - name: Verify wheel contents and isolated CLI boot
+        run: |
+          python - <<'EOF'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert "eval_studio/web/static/index.html" in names, "Missing static SPA index.html in wheel"
+          assert any(n.startswith("eval_studio/receipts/") for n in names), "Missing receipts module in wheel"
+          print(f"Verified wheel {wheels[0]} ({len(names)} entries).")
+          EOF
+          python -m venv /tmp/smoke_venv
+          /tmp/smoke_venv/bin/pip install dist/*.whl
+          /tmp/smoke_venv/bin/eval-studio --help
+          /tmp/smoke_venv/bin/eval-studio --version
