@@ -20,8 +20,9 @@ export function RunLauncherPage() {
   const { params } = useSafeQueryParams();
   const [mode, setMode] = useState<"standard" | "quick-compare" | "ablation">(() => {
     const t = params.get("tab");
-    if (t === "quick-compare") return "quick-compare";
-    if (t === "ablation") return "ablation";
+    const m = params.get("mode");
+    if (t === "quick-compare" || m === "quick") return "quick-compare";
+    if (t === "ablation" || m === "ablation") return "ablation";
     return "standard";
   });
   const [tasks, setTasks] = useState<TaskSummary[]>([]);

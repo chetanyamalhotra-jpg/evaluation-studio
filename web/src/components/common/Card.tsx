@@ -6,6 +6,7 @@ export interface CardProps {
   actions?: ReactNode;
   footer?: ReactNode;
   elevated?: boolean;
+  luminous?: boolean;
   padding?: "none" | "sm" | "md" | "lg";
   className?: string;
   children: ReactNode;
@@ -24,6 +25,7 @@ export function Card({
   actions,
   footer,
   elevated = false,
+  luminous = false,
   padding = "md",
   className = "",
   children,
@@ -32,11 +34,11 @@ export function Card({
 
   return (
     <section
-      className={`telemetry-transition rounded-md border ${className}`}
+      className={`telemetry-transition ${luminous ? "card-luminous" : "rounded-md border"} ${className}`}
       style={{
         backgroundColor: elevated ? "var(--bg-elevated)" : "var(--bg-surface)",
         borderColor: "var(--border-subtle)",
-        boxShadow: "none",
+        boxShadow: luminous ? undefined : "none",
       }}
     >
       {hasHeader && (

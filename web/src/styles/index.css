@@ -172,8 +172,53 @@ html[data-theme="light"] .glass-control {
   pointer-events: none;
   z-index: 0;
   background:
-    radial-gradient(60% 45% at 18% 8%, rgba(6, 182, 212, 0.08), transparent 70%),
-    radial-gradient(50% 40% at 85% 15%, rgba(16, 185, 129, 0.05), transparent 72%);
+    radial-gradient(62% 48% at 16% 6%, rgba(6, 182, 212, 0.12), transparent 70%),
+    radial-gradient(52% 44% at 86% 14%, rgba(16, 185, 129, 0.08), transparent 72%),
+    radial-gradient(48% 42% at 50% 92%, rgba(15, 118, 110, 0.08), transparent 74%);
+}
+
+html[data-theme="light"] .ambient-canvas {
+  background:
+    radial-gradient(64% 48% at 16% 8%, rgba(6, 182, 212, 0.1), transparent 72%),
+    radial-gradient(54% 44% at 86% 14%, rgba(16, 185, 129, 0.07), transparent 72%),
+    radial-gradient(50% 42% at 50% 90%, rgba(15, 118, 110, 0.05), transparent 74%);
+}
+
+.card-luminous {
+  position: relative;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
+.card-luminous::before {
+  content: "";
+  position: absolute;
+  inset: 0 14px auto 14px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(6, 182, 212, 0.55) 35%,
+    rgba(16, 185, 129, 0.45) 65%,
+    transparent
+  );
+}
+
+html[data-theme="light"] .card-luminous {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+html.surface-solid .card-luminous {
+  box-shadow: none;
+}
+
+html.surface-solid .card-luminous::before {
+  display: none;
 }
 
 html.surface-solid .glass-chrome,
@@ -235,7 +280,40 @@ html.surface-solid .glass-control {
   animation: drawerSlideIn var(--duration-drawer) var(--ease-spring) both;
 }
 
+@keyframes evalLoopFlow {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -36;
+  }
+}
+
+@keyframes livePulseRing {
+  0%,
+  100% {
+    opacity: 0.9;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(1.18);
+  }
+}
+
+.eval-loop-flow-arc {
+  animation: evalLoopFlow 2.4s linear infinite;
+}
+
+.live-pulse-ring {
+  animation: livePulseRing 2s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .eval-loop-flow-arc,
+  .live-pulse-ring {
+    animation: none !important;
+  }
   *,
   *::before,
   *::after {

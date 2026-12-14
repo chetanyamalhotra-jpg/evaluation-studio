@@ -16,6 +16,7 @@ import {
 import { BUILTIN_TRIAGE_TAGS, SampleInspector } from "../components/receipts/SampleInspector";
 import { SampleLedger } from "../components/receipts/SampleLedger";
 import { TriageToolbar } from "../components/receipts/TriageToolbar";
+import { RadialGauge, VisualMetricBar } from "../components/ui/GraphicalGauges";
 import { useSafeNavigate, useSafeQueryParams } from "../hooks/useSafeNav";
 import type {
   ClinicianReviewItem,
@@ -542,42 +543,95 @@ export function ReceiptVaultPage() {
         </div>
       )}
 
-      {manifest && (
-        <div className="structural-grid grid-cols-2 lg:grid-cols-5">
-          <div className="p-3.5" style={{ backgroundColor: "var(--bg-surface)" }}>
-            <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
-              Model / Task
-            </span>
-            <p className="font-mono-num mt-1 truncate font-semibold">{manifest.model_id}</p>
-            <p className="truncate text-[13px]" style={{ color: "var(--text-secondary)" }}>
-              {manifest.task_name}
-            </p>
-          </div>
-          {Object.entries(manifest.metrics)
-            .slice(0, 3)
-            .map(([mName, mSum]) => (
-              <div key={mName} className="p-3.5" style={{ backgroundColor: "var(--bg-surface)" }}>
-                <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
-                  {mName}
-                </span>
-                <p className="font-mono-num mt-1 text-[18px] font-semibold">
-                  {formatMetric(mSum.value)}
-                </p>
+      {manifest && (() => {
+        const metricEntries = Object.entries(manifest.metrics);
+        const primaryEntry = metricEntries[0];
+        const secondaryEntries = metricEntries.slice(1, 3);
+        const passedSamples = samples.filter((s) => {
+          const firstSuite = Object.values(s.metrics)[0];
+          const firstVal = firstSuite ? Object.values(firstSuite)[0] : undefined;
+          return firstVal != null && firstVal >= 0.5;
+        }).length;
+        const truncatedSamples = samples.filter((s) =>
+          s.raw_responses.some((r) => r.thinking_truncated)
+        ).length;
+        const failedSamples = Math.max(0, samples.length - passedSamples);
+
+        return (
+          <div className="card-luminous grid grid-cols-1 gap-4 p-4 lg:grid-cols-12">
+            <div className="min-w-0 lg:col-span-3">
+              <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
+                Model / Task
+              </span>
+              <p className="font-mono-num mt-1 truncate font-semibold">{manifest.model_id}</p>
+              <p className="truncate text-[13px]" style={{ color: "var(--text-secondary)" }}>
+                {manifest.task_name}
+              </p>
+              <div className="mt-2">
+                <StatusBadge
+                  status={manifest.safety_gate_passed === false ? "SAFETY FAIL" : "SAFETY PASS"}
+                />
               </div>
-            ))}
-          <div className="p-3.5" style={{ backgroundColor: "var(--bg-surface)" }}>
-            <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
-              Cost &amp; Samples
-            </span>
-            <p className="font-mono-num mt-1 text-[18px] font-semibold">
-              {formatUsd(manifest.total_cost_usd)}
-            </p>
-            <p className="font-mono-num text-[13px]" style={{ color: "var(--text-secondary)" }}>
-              {detail?.total_samples ?? 0} samples
-            </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 lg:col-span-5">
+              {primaryEntry && (
+                <RadialGauge
+                  value={Math.max(0, Math.min(100, primaryEntry[1].value * 100))}
+                  label={primaryEntry[0]}
+                  sublabel={`n=${primaryEntry[1].n_samples}`}
+                  displayValue={formatMetric(primaryEntry[1].value)}
+                  tone={safetyFailed ? "rose" : "cyan"}
+                  size={70}
+                />
+              )}
+              {calibration?.gwets_ac1 != null && (
+                <RadialGauge
+                  value={Math.max(0, Math.min(100, calibration.gwets_ac1 * 100))}
+                  label="Gwet AC1"
+                  sublabel={`${calibration.graded_count}/${calibration.total_samples} graded`}
+                  displayValue={`${Math.round(calibration.gwets_ac1 * 100)}%`}
+                  tone="emerald"
+                  size={70}
+                />
+              )}
+              {secondaryEntries.length > 0 && (
+                <div className="flex flex-wrap gap-4">
+                  {secondaryEntries.map(([mName, mSum]) => (
+                    <div key={mName}>
+                      <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
+                        {mName}
+                      </span>
+                      <p className="font-mono-num mt-0.5 text-[18px] font-semibold">
+                        {formatMetric(mSum.value)}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col justify-between gap-2 lg:col-span-4">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
+                  Cost &amp; Samples
+                </span>
+                <span className="font-mono-num text-[16px] font-semibold">
+                  {formatUsd(manifest.total_cost_usd)} · {detail?.total_samples ?? 0} samples
+                </span>
+              </div>
+              <VisualMetricBar
+                label="Loaded sample outcomes"
+                segments={[
+                  { key: "pass", label: "Pass", value: passedSamples, tone: "emerald" },
+                  { key: "fail", label: "Fail", value: failedSamples, tone: "rose" },
+                  { key: "trunc", label: "Truncated", value: truncatedSamples, tone: "amber" },
+                ]}
+              />
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       <TriageToolbar
         triageFilter={triageFilter}

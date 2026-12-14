@@ -16,6 +16,60 @@ from eval_studio.receipts.verify import verify_receipt
 from eval_studio.stats.subgroups import compute_subgroup_matrix
 
 
+def _build_inline_brand_mark_svg() -> str:
+    """Return a self-contained inline SVG brand emblem for standalone HTML reports."""
+    return (
+        '<svg width="36" height="36" viewBox="0 0 120 120" fill="none" '
+        'aria-hidden="true" style="flex-shrink:0;">'
+        "<defs>"
+        '<linearGradient id="es-rpt-tile" x1="12" y1="8" x2="108" y2="112" '
+        'gradientUnits="userSpaceOnUse">'
+        '<stop offset="0%" stop-color="#E2F4FA" stop-opacity="0.34"/>'
+        '<stop offset="50%" stop-color="#94A3B8" stop-opacity="0.14"/>'
+        '<stop offset="100%" stop-color="#0F766E" stop-opacity="0.24"/>'
+        "</linearGradient>"
+        '<linearGradient id="es-rpt-cyan" x1="20" y1="22" x2="100" y2="98" '
+        'gradientUnits="userSpaceOnUse">'
+        '<stop offset="0%" stop-color="#38BDF8"/>'
+        '<stop offset="50%" stop-color="#06B6D4"/>'
+        '<stop offset="100%" stop-color="#0E7490"/>'
+        "</linearGradient>"
+        '<linearGradient id="es-rpt-teal" x1="98" y1="22" x2="22" y2="98" '
+        'gradientUnits="userSpaceOnUse">'
+        '<stop offset="0%" stop-color="#10B981"/>'
+        '<stop offset="52%" stop-color="#14B8A6"/>'
+        '<stop offset="100%" stop-color="#0F766E"/>'
+        "</linearGradient>"
+        "</defs>"
+        '<rect x="6" y="6" width="108" height="108" rx="26" fill="url(#es-rpt-tile)" '
+        'stroke="rgba(255,255,255,0.45)" stroke-width="1.8"/>'
+        '<rect x="9.5" y="9.5" width="101" height="101" rx="22.5" fill="none" '
+        'stroke="rgba(255,255,255,0.52)" stroke-width="1.4"/>'
+        '<g transform="rotate(45 60 60)">'
+        '<rect x="16" y="39" width="88" height="42" rx="21" fill="none" '
+        'stroke="url(#es-rpt-cyan)" stroke-width="10.5"/>'
+        "</g>"
+        '<g transform="rotate(-45 60 60)">'
+        '<rect x="16" y="39" width="88" height="42" rx="21" fill="none" '
+        'stroke="url(#es-rpt-teal)" stroke-width="10.5"/>'
+        "</g>"
+        '<g transform="rotate(45 60 60)">'
+        '<path d="M 46 39 H 74" stroke="url(#es-rpt-cyan)" stroke-width="10.5" '
+        'stroke-linecap="round"/>'
+        '<path d="M 46 81 H 74" stroke="url(#es-rpt-cyan)" stroke-width="10.5" '
+        'stroke-linecap="round"/>'
+        "</g>"
+        '<circle cx="60" cy="60" r="15.5" fill="rgba(7,11,17,0.4)" '
+        'stroke="rgba(255,255,255,0.85)" stroke-width="1.5"/>'
+        '<circle cx="60" cy="60" r="10" fill="none" stroke="#06B6D4" stroke-width="1.4"/>'
+        '<path d="M 60 40.5 V 47.5 M 60 72.5 V 79.5 M 40.5 60 H 47.5 M 72.5 60 H 79.5" '
+        'stroke="rgba(255,255,255,0.9)" stroke-width="1.8" stroke-linecap="round"/>'
+        '<circle cx="60" cy="60" r="4.2" fill="#10B981"/>'
+        '<circle cx="60" cy="60" r="2.1" fill="#ECFEFF"/>'
+        "</svg>"
+    )
+
+
 def _safe_text(raw: Any) -> str:
     return html.escape(redact_secrets(str(raw or "")), quote=True)
 
@@ -402,6 +456,8 @@ def build_standalone_html_report(
     )
     embedded_json = _safe_json_for_script(sample_records)
 
+    brand_svg = _build_inline_brand_mark_svg()
+
     return f"""<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -456,10 +512,13 @@ def build_standalone_html_report(
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div>
-      <h1 style="margin:0;font-size:22px;">Evaluation Studio Offline Report</h1>
-      <div style="color:var(--muted);font-size:13px;">
-        Primary metric: <code>{_safe_text(primary_metric)}</code>
+    <div style="display:flex;align-items:center;gap:12px;">
+      {brand_svg}
+      <div>
+        <h1 style="margin:0;font-size:22px;">Evaluation Studio Offline Report</h1>
+        <div style="color:var(--muted);font-size:13px;">
+          Primary metric: <code>{_safe_text(primary_metric)}</code>
+        </div>
       </div>
     </div>
     <button id="themeBtn" type="button">Toggle Light / Dark</button>

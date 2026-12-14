@@ -5,23 +5,10 @@ import { api } from "../../api/client";
 import { useTheme } from "../../context/ThemeContext";
 import type { HealthResponse } from "../../types/evalStudio";
 import { preloadRoute } from "../../utils/routePreload";
+import { BrandLogo } from "../ui/BrandLogo";
 import { CommandPalette } from "./CommandPalette";
 import { JobTray } from "./JobTray";
-
-interface NavItem {
-  to: string;
-  label: string;
-}
-
-const NAV_ITEMS: NavItem[] = [
-  { to: "/", label: "Home" },
-  { to: "/tests", label: "Tests" },
-  { to: "/papers", label: "Papers" },
-  { to: "/run", label: "Run" },
-  { to: "/receipts", label: "Receipts" },
-  { to: "/compare", label: "Compare" },
-  { to: "/settings", label: "Settings" },
-];
+import { LoopNavBar } from "./LoopNavBar";
 
 export interface StudioLayoutProps {
   children: ReactNode;
@@ -64,44 +51,19 @@ export function StudioLayout({ children }: StudioLayoutProps) {
         className="glass-chrome sticky top-0 z-30 border-b"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <div className="mx-auto flex h-14 max-w-[1360px] items-center justify-between gap-4 px-4 sm:px-6">
-          <div className="flex shrink-0 items-center gap-2.5">
-            <svg
-              width="22"
-              height="22"
-              viewBox="0 0 24 24"
-              fill="none"
-              aria-hidden="true"
-              className="shrink-0"
-            >
-              <rect
-                x="2.5"
-                y="2.5"
-                width="19"
-                height="19"
-                rx="3"
-                stroke="var(--accent-cyan)"
-                strokeWidth="1.75"
-              />
-              <path
-                d="M12 6.5V17.5M6.5 12H17.5"
-                stroke="var(--accent-cyan)"
-                strokeWidth="1.75"
-                strokeLinecap="square"
-              />
-              <circle cx="12" cy="12" r="2.25" fill="var(--accent-cyan)" />
-            </svg>
+        <div className="mx-auto flex h-14 max-w-[1360px] items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex shrink-0 items-center gap-2">
             <NavLink
               to="/"
               onMouseEnter={() => preloadRoute("/")}
-              className="text-[18px] font-bold tracking-[-0.025em] whitespace-nowrap"
-              style={{ color: "var(--text-primary)" }}
+              onFocus={() => preloadRoute("/")}
+              className="shrink-0"
             >
-              Evaluation Studio
+              <BrandLogo size={30} showWordmark wordmarkSize="md" />
             </NavLink>
             {health && (
               <span
-                className="font-mono-num text-ui-sm hidden sm:inline"
+                className="font-mono-num text-ui-sm hidden 2xl:inline"
                 style={{ color: "var(--text-muted)" }}
               >
                 v{health.version}
@@ -109,37 +71,7 @@ export function StudioLayout({ children }: StudioLayoutProps) {
             )}
           </div>
 
-          <nav
-            className="flex min-w-0 items-center gap-1 overflow-x-auto"
-            aria-label="Primary navigation"
-          >
-            {NAV_ITEMS.map((item) => (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                end={item.to === "/"}
-                onMouseEnter={() => preloadRoute(item.to)}
-                onFocus={() => preloadRoute(item.to)}
-                className="telemetry-transition text-ui-base relative flex h-14 shrink-0 items-center px-2.5 whitespace-nowrap sm:px-3"
-                style={({ isActive }) => ({
-                  color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
-                  fontWeight: isActive ? 600 : 500,
-                })}
-              >
-                {({ isActive }) => (
-                  <>
-                    <span>{item.label}</span>
-                    {isActive && (
-                      <span
-                        className="absolute inset-x-2 bottom-0 h-[2px]"
-                        style={{ backgroundColor: "var(--accent-cyan)" }}
-                      />
-                    )}
-                  </>
-                )}
-              </NavLink>
-            ))}
-          </nav>
+          <LoopNavBar />
 
           <div className="flex shrink-0 items-center gap-2">
             <button
@@ -158,7 +90,7 @@ export function StudioLayout({ children }: StudioLayoutProps) {
             </button>
 
             <span
-              className="font-mono-num text-ui-sm hidden items-center gap-2 lg:inline-flex"
+              className="font-mono-num text-ui-sm hidden items-center gap-2 xl:inline-flex"
               style={{
                 color: health ? "var(--accent-emerald)" : "var(--accent-rose)",
               }}
