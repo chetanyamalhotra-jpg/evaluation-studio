@@ -6,7 +6,7 @@ import html
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from eval_studio.cache.triage_store import TriageStore
 from eval_studio.exports.tables import build_comparison_tables, load_receipts_for_export
@@ -98,6 +98,8 @@ def build_standalone_html_report(
     metrics: Sequence[str] | None = None,
     include_unreportable: bool = False,
     triage_store: TriageStore | None = None,
+    cluster_by: str | None = None,
+    bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto",
 ) -> str:
     """Build a single-file offline HTML report with zero external CDN links and strict escaping."""
     table_res = build_comparison_tables(
@@ -105,6 +107,8 @@ def build_standalone_html_report(
         baseline_id=baseline_id,
         metrics=metrics,
         include_unreportable=include_unreportable,
+        cluster_by=cluster_by,
+        bootstrap_mode=bootstrap_mode,
     )
     loaded, _, _ = load_receipts_for_export(
         receipt_dirs,
@@ -126,6 +130,12 @@ def build_standalone_html_report(
         if not ver.valid:
             banner_reasons.append(
                 f"{bundle.receipt_id}: verify-receipt failed ({'; '.join(ver.errors)})"
+            )
+        if not bundle.manifest.safety_gate_passed:
+            banner_reasons.append(
+                f"{bundle.receipt_id}: CLINICAL SAFETY GATE FAILED "
+                f"({bundle.manifest.critical_harm_count} critical harm failure(s), "
+                f"max allowed {bundle.manifest.max_critical_harm_failures})"
             )
 
     baseline = loaded[0]
@@ -195,31 +205,50 @@ def build_standalone_html_report(
             if (not r.reportable or "selection_biased_metric_rerun" in r.audit_flags)
             else ""
         )
+        safety_badge = (
+            '<span class="badge badge-emerald">PASS</span>'
+            if r.safety_gate_passed
+            else f'<span class="badge badge-rose">FAIL ({r.critical_harm_count} crit)</span>'
+        )
         status_badge = (
             '<span class="badge badge-amber">UNRESOLVED</span>'
             if r.unresolved
             else '<span class="badge badge-emerald">OK</span>'
         )
-        delta_s = (
-            "Baseline"
-            if r.is_baseline
-            else (
-                f"{'+' if r.delta_vs_baseline > 0 else ''}{r.delta_vs_baseline * 100:.2f}%"
-                if r.delta_vs_baseline is not None
-                else "N/A"
-            )
+        if r.is_baseline:
+            delta_s = "Baseline"
+        elif r.delta_vs_baseline is not None:
+            sign = "+" if r.delta_vs_baseline > 0 else ""
+            if r.delta_ci_low is not None and r.delta_ci_high is not None:
+                delta_s = (
+                    f"{sign}{r.delta_vs_baseline * 100:.2f}% "
+                    f"[{r.delta_ci_low * 100:.1f}%, {r.delta_ci_high * 100:.1f}%]"
+                )
+            else:
+                delta_s = f"{sign}{r.delta_vs_baseline * 100:.2f}%"
+        else:
+            delta_s = "N/A"
+        p_raw_s = f"{r.p_value_raw:.4f}" if r.p_value_raw is not None else "N/A"
+        p_bh_s = f"{r.p_adj_bh:.4f}" if r.p_adj_bh is not None else "N/A"
+        if r.multiplicity_flipped:
+            p_bh_s += " (NS)"
+        n_disp = (
+            f"{r.n_samples} ({r.n_clusters} {r.cluster_by})"
+            if (r.bootstrap_mode == "cluster" and r.n_clusters is not None and r.cluster_by)
+            else str(r.n_samples)
         )
-        p_s = f"{r.mcnemar_p_value:.4f}" if r.mcnemar_p_value is not None else "N/A"
         lat_s = f"{r.median_latency_ms:.1f} ms" if r.median_latency_ms is not None else "N/A"
         table_rows_html.append(
             "<tr>"
             f"<td><code>{_safe_text(r.model_id)}</code> "
             f"({_safe_text(r.receipt_id)}){exp_badge}</td>"
-            f"<td class=\"num\">{r.n_samples}</td>"
+            f"<td class=\"num\">{_safe_text(n_disp)}</td>"
             f"<td class=\"num\" data-sort=\"{r.score:.6f}\">{r.score * 100:.2f}% "
             f"[{r.ci_low * 100:.1f}%, {r.ci_high * 100:.1f}%]</td>"
             f"<td class=\"num\">{_safe_text(delta_s)}</td>"
-            f"<td class=\"num\">{_safe_text(p_s)}</td>"
+            f"<td class=\"num\">{_safe_text(p_raw_s)}</td>"
+            f"<td class=\"num\">{_safe_text(p_bh_s)}</td>"
+            f"<td>{safety_badge}</td>"
             f"<td>{status_badge}</td>"
             f"<td class=\"num\">${r.total_cost_usd:.4f}</td>"
             f"<td class=\"num\">{_safe_text(lat_s)}</td>"
@@ -305,10 +334,12 @@ def build_standalone_html_report(
       <table id="summaryTable">
         <thead>
           <tr>
-            <th>Model / Run</th><th style="text-align:right;">n</th>
+            <th>Model / Run</th><th style="text-align:right;">n (Clusters)</th>
             <th style="text-align:right;">Score (95% CI)</th>
-            <th style="text-align:right;">Delta</th>
-            <th style="text-align:right;">McNemar p</th><th>Status</th>
+            <th style="text-align:right;">Delta (95% CI)</th>
+            <th style="text-align:right;">p (raw)</th>
+            <th style="text-align:right;">p (BH-FDR)</th>
+            <th>Safety Gate</th><th>Status</th>
             <th style="text-align:right;">Cost</th><th style="text-align:right;">Med. Lat.</th>
           </tr>
         </thead>

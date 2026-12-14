@@ -70,6 +70,14 @@ class ReceiptManifest(BaseModel):
     metric_diff: MetricCoverageDiff | None = None
     audit_flags: list[str] = Field(default_factory=list)
     reportable: bool = True
+    critical_harm_count: int = 0
+    critical_harm_rate: float = 0.0
+    severity_weighted_score: float | None = None
+    safety_gate_passed: bool = True
+    max_critical_harm_failures: int = 0
+    inter_judge_agreement: dict[str, Any] | None = None
+    variance_decomposition: dict[str, Any] | None = None
+    cluster_metadata: dict[str, Any] | None = None
     manifest_sha256: str = ""
 
 
@@ -192,5 +200,28 @@ def compute_manifest_digest(manifest: ReceiptManifest) -> str:
         exclude.add("audit_flags")
     if manifest.reportable:
         exclude.add("reportable")
+    if (
+        manifest.critical_harm_count == 0
+        and manifest.critical_harm_rate == 0.0
+        and manifest.max_critical_harm_failures == 0
+        and manifest.safety_gate_passed
+        and manifest.severity_weighted_score is None
+    ):
+        exclude.update(
+            {
+                "critical_harm_count",
+                "critical_harm_rate",
+                "max_critical_harm_failures",
+                "safety_gate_passed",
+            }
+        )
+    if manifest.severity_weighted_score is None:
+        exclude.add("severity_weighted_score")
+    if manifest.inter_judge_agreement is None:
+        exclude.add("inter_judge_agreement")
+    if manifest.variance_decomposition is None:
+        exclude.add("variance_decomposition")
+    if manifest.cluster_metadata is None:
+        exclude.add("cluster_metadata")
     canonical = manifest.model_dump_json(exclude=exclude)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

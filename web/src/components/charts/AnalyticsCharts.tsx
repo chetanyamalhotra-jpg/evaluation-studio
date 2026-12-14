@@ -19,7 +19,11 @@ import {
   YAxis,
   ZAxis,
 } from "recharts";
-import type { CategoryBreakdownEntry, CompareRunSummary } from "../../types/evalStudio";
+import type {
+  CategoryBreakdownEntry,
+  CompareRunSummary,
+  PairwiseComparison,
+} from "../../types/evalStudio";
 import { downloadCsv, exportElementToPng, exportElementToSvg } from "../../utils/export";
 import { formatMetric, formatUsd } from "../../utils/format";
 import { Card } from "../common";
@@ -352,6 +356,151 @@ export function CategoryBreakdownTable({
             ))}
           </tbody>
         </table>
+      </div>
+    </Card>
+  );
+}
+
+export function PairedDeltaChart({
+  pairwise,
+  runs,
+}: {
+  pairwise: PairwiseComparison[];
+  runs: CompareRunSummary[];
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  if (pairwise.length === 0) return null;
+
+  const modelByReceipt = Object.fromEntries(runs.map((r) => [r.receipt_id, r.model_id]));
+  const rows = pairwise.map((p) => {
+    const chalName = modelByReceipt[p.challenger_id] ?? p.challenger_id;
+    const baseName = modelByReceipt[p.baseline_id] ?? p.baseline_id;
+    return {
+      label: `${chalName} vs ${baseName}`,
+      delta: p.paired_bootstrap.mean_delta * 100,
+      ciLow: p.paired_bootstrap.ci_low * 100,
+      ciHigh: p.paired_bootstrap.ci_high * 100,
+      pRaw: p.p_value_raw ?? p.paired_bootstrap.p_value,
+      pBh: p.p_adj_bh ?? null,
+      flipped: Boolean(p.multiplicity_flipped),
+      unresolved: p.unresolved,
+      noiseBandPct: p.noise_floor ? p.noise_floor.flip_rate * 25 : 0,
+    };
+  });
+
+  const maxAbs = Math.max(
+    10,
+    ...rows.flatMap((r) => [Math.abs(r.ciLow), Math.abs(r.ciHigh), Math.abs(r.delta), r.noiseBandPct])
+  );
+  const bound = Math.ceil(maxAbs / 5) * 5;
+  const width = 720;
+  const leftPad = 210;
+  const rightPad = 175;
+  const plotW = width - leftPad - rightPad;
+  const rowH = 38;
+  const topPad = 24;
+  const height = topPad + rows.length * rowH + 28;
+  const toX = (pct: number) => leftPad + ((pct + bound) / (2 * bound)) * plotW;
+  const zeroX = toX(0);
+  const maxNoise = Math.max(...rows.map((r) => r.noiseBandPct), 0);
+  const noiseLeft = toX(-maxNoise);
+  const noiseRight = toX(maxNoise);
+
+  const csvRows = rows.map((r) => ({
+    comparison: r.label,
+    delta_pct: r.delta.toFixed(2),
+    ci_low_pct: r.ciLow.toFixed(2),
+    ci_high_pct: r.ciHigh.toFixed(2),
+    p_raw: r.pRaw.toFixed(4),
+    p_bh_fdr: r.pBh !== null ? r.pBh.toFixed(4) : "",
+    multiplicity_flipped: r.flipped,
+    unresolved: r.unresolved,
+  }));
+
+  return (
+    <Card
+      title="Paired delta forest plot (95% CI)"
+      subtitle="Model minus baseline percentage points with zero line and noise-floor band"
+      actions={<ExportToolbar containerRef={ref} basename="paired-delta-forest" csvRows={csvRows} />}
+    >
+      <div ref={ref} className="w-full overflow-x-auto">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full min-w-[540px]"
+          role="img"
+          aria-label="Paired delta 95% confidence interval forest plot"
+        >
+          {maxNoise > 0 && (
+            <rect
+              x={noiseLeft}
+              y={topPad - 6}
+              width={Math.max(2, noiseRight - noiseLeft)}
+              height={rows.length * rowH + 8}
+              fill="rgba(245, 158, 11, 0.14)"
+            />
+          )}
+          <line
+            x1={zeroX}
+            y1={topPad - 8}
+            x2={zeroX}
+            y2={topPad + rows.length * rowH + 4}
+            stroke="#94A3B8"
+            strokeDasharray="4 3"
+            strokeWidth={1.5}
+          />
+          {[-bound, -bound / 2, 0, bound / 2, bound].map((tick) => (
+            <text
+              key={tick}
+              x={toX(tick)}
+              y={height - 6}
+              textAnchor="middle"
+              fill="#94A3B8"
+              fontSize="13"
+              fontFamily="JetBrains Mono, monospace"
+            >
+              {tick > 0 ? `+${tick.toFixed(0)}%` : `${tick.toFixed(0)}%`}
+            </text>
+          ))}
+          {rows.map((r, idx) => {
+            const cy = topPad + idx * rowH + rowH / 2;
+            const x1 = toX(r.ciLow);
+            const x2 = toX(r.ciHigh);
+            const xm = toX(r.delta);
+            const color = r.unresolved || r.flipped ? "#F59E0B" : r.delta >= 0 ? "#10B981" : "#06B6D4";
+            const statusText = r.flipped
+              ? "BH-FDR NS"
+              : r.unresolved
+                ? "UNRESOLVED"
+                : "SIG";
+            return (
+              <g key={r.label}>
+                <text
+                  x={leftPad - 10}
+                  y={cy + 4}
+                  textAnchor="end"
+                  fill="currentColor"
+                  fontSize="13"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  {r.label.length > 26 ? `${r.label.slice(0, 24)}..` : r.label}
+                </text>
+                <line x1={x1} y1={cy} x2={x2} y2={cy} stroke={color} strokeWidth={2.5} />
+                <line x1={x1} y1={cy - 5} x2={x1} y2={cy + 5} stroke={color} strokeWidth={2} />
+                <line x1={x2} y1={cy - 5} x2={x2} y2={cy + 5} stroke={color} strokeWidth={2} />
+                <circle cx={xm} cy={cy} r={5} fill={color} />
+                <text
+                  x={width - rightPad + 10}
+                  y={cy + 4}
+                  fill={color}
+                  fontSize="13"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  {`${r.delta >= 0 ? "+" : ""}${r.delta.toFixed(1)}% (${statusText})`}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
       </div>
     </Card>
   );

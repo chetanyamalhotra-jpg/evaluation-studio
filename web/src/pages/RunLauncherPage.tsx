@@ -25,6 +25,8 @@ export function RunLauncherPage() {
   const [baseUrl, setBaseUrl] = useState("");
   const [judgeModel, setJudgeModel] = useState("");
   const [fallbackJudgeModel, setFallbackJudgeModel] = useState("");
+  const [juryModels, setJuryModels] = useState<Array<{ model_id: string; base_url: string }>>([]);
+  const [juryAggregation, setJuryAggregation] = useState<"majority" | "mean">("majority");
   const [limit, setLimit] = useState<string>("");
   const [repeats, setRepeats] = useState(1);
   const [concurrency, setConcurrency] = useState(1);
@@ -123,23 +125,30 @@ export function RunLauncherPage() {
     }
   };
 
-  const buildPayload = () => ({
-    task_path: taskPath,
-    model_backend: backend,
-    model_id: modelId,
-    base_url: baseUrl.trim() || undefined,
-    judge_model: judgeModel.trim() || undefined,
-    fallback_judge_model: fallbackJudgeModel.trim() || undefined,
-    limit: limit.trim() ? Number(limit) : null,
-    repeats,
-    concurrency,
-    filters: selectedFilters,
-    olmes_enabled: olmesEnabled,
-    enable_thinking: enableThinking,
-    think_end_token: enableThinking ? thinkEndToken : null,
-    bootstrap_iters: bootstrapIters,
-    max_cost_usd: maxCostUsd.trim() ? Number(maxCostUsd) : null,
-  });
+  const buildPayload = () => {
+    const validJury = juryModels
+      .filter((j) => j.model_id.trim().length > 0)
+      .map((j) => ({ model_id: j.model_id.trim(), base_url: j.base_url.trim() || undefined }));
+    return {
+      task_path: taskPath,
+      model_backend: backend,
+      model_id: modelId,
+      base_url: baseUrl.trim() || undefined,
+      judge_model: validJury.length === 0 ? judgeModel.trim() || undefined : undefined,
+      fallback_judge_model: fallbackJudgeModel.trim() || undefined,
+      judge_jury: validJury,
+      jury_aggregation: juryAggregation,
+      limit: limit.trim() ? Number(limit) : null,
+      repeats,
+      concurrency,
+      filters: selectedFilters,
+      olmes_enabled: olmesEnabled,
+      enable_thinking: enableThinking,
+      think_end_token: enableThinking ? thinkEndToken : null,
+      bootstrap_iters: bootstrapIters,
+      max_cost_usd: maxCostUsd.trim() ? Number(maxCostUsd) : null,
+    };
+  };
 
   const subscribeRun = (runId: string) => {
     cleanupRef.current?.();
@@ -402,6 +411,78 @@ export function RunLauncherPage() {
                   />
                 </label>
 
+                <div className="space-y-2 sm:col-span-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-ui-sm font-medium" style={{ color: "var(--text-secondary)" }}>
+                      Multi-Judge Jury ({juryModels.length}/3)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {juryModels.length >= 2 && (
+                        <select
+                          aria-label="Jury aggregation mode"
+                          value={juryAggregation}
+                          onChange={(e) =>
+                            setJuryAggregation(e.target.value as "majority" | "mean")
+                          }
+                          className="input-control py-1 px-2 text-ui-sm"
+                        >
+                          <option value="majority">Majority vote</option>
+                          <option value="mean">Mean score</option>
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        disabled={juryModels.length >= 3}
+                        onClick={() =>
+                          setJuryModels((prev) => [...prev, { model_id: "mock", base_url: "" }])
+                        }
+                        className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 font-medium disabled:opacity-40"
+                        style={{ borderColor: "var(--border-subtle)", color: "var(--accent-cyan)" }}
+                      >
+                        + Add jury judge
+                      </button>
+                    </div>
+                  </div>
+                  {juryModels.map((jm, jIdx) => (
+                    <div key={jIdx} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                      <input
+                        value={jm.model_id}
+                        onChange={(e) =>
+                          setJuryModels((prev) =>
+                            prev.map((row, idx) =>
+                              idx === jIdx ? { ...row, model_id: e.target.value } : row
+                            )
+                          )
+                        }
+                        placeholder={`Judge #${jIdx + 1} model ID`}
+                        className="input-control font-mono-num px-2.5 py-1.5 sm:col-span-5"
+                      />
+                      <input
+                        value={jm.base_url}
+                        onChange={(e) =>
+                          setJuryModels((prev) =>
+                            prev.map((row, idx) =>
+                              idx === jIdx ? { ...row, base_url: e.target.value } : row
+                            )
+                          )
+                        }
+                        placeholder="Base URL (optional)"
+                        className="input-control font-mono-num px-2.5 py-1.5 sm:col-span-5"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setJuryModels((prev) => prev.filter((_, idx) => idx !== jIdx))
+                        }
+                        className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2 py-1.5 sm:col-span-2"
+                        style={{ borderColor: "var(--border-subtle)", color: "var(--accent-rose)" }}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
                 <label className="text-ui-sm block space-y-1.5">
                   <span style={{ color: "var(--text-secondary)" }}>Hard USD cap (--max-cost-usd)</span>
                   <input
@@ -574,6 +655,19 @@ export function RunLauncherPage() {
                     <span style={{ color: "var(--text-secondary)" }}>Judge estimated USD</span>
                     <span className="font-mono-num">{formatUsd(estimate.judge_usd)}</span>
                   </div>
+                  {estimate.judge_breakdown &&
+                    estimate.judge_breakdown.map((jb, idx) => (
+                      <div
+                        key={`${jb.model_id}-${idx}`}
+                        className="text-ui-sm flex justify-between px-5 py-2"
+                        style={{ backgroundColor: "var(--bg-elevated)" }}
+                      >
+                        <span className="font-mono-num" style={{ color: "var(--text-muted)" }}>
+                          Judge #{idx + 1}: {jb.model_id}
+                        </span>
+                        <span className="font-mono-num">{formatUsd(jb.estimated_usd)}</span>
+                      </div>
+                    ))}
                   <div className="text-ui-base flex items-center justify-between px-5 py-3.5 font-semibold">
                     <span>Projected total</span>
                     <span className="font-mono-num" style={{ color: "var(--accent-cyan)" }}>

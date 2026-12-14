@@ -19,6 +19,8 @@ SingleTriageFilter = Literal[
     "truncated_thinking",
     "latency_outlier",
     "errors_only",
+    "critical_harm",
+    "needs_human_review",
     "tagged",
 ]
 
@@ -172,6 +174,16 @@ def matches_single_triage(
         missing_judge = expect_judge and "llm_judge" not in scores
         return has_err or missing_judge or not sample.raw_responses
 
+    if triage_filter == "critical_harm":
+        return bool(sample.metadata.get("critical_harm", False)) or (
+            str(sample.metadata.get("harm_severity", "")).lower() == "critical"
+        )
+
+    if triage_filter == "needs_human_review":
+        return bool(sample.metadata.get("needs_human_review", False)) or bool(
+            sample.metadata.get("judge_disagreement", False)
+        )
+
     # triage_filter == "tagged"
     rec_tags = triage_record.tags if triage_record is not None else []
     cleaned_tag = (tag or "").strip().lower()
@@ -288,6 +300,8 @@ def compute_triage_summary(
         "truncated_thinking": 0,
         "latency_outlier": 0,
         "errors_only": 0,
+        "critical_harm": 0,
+        "needs_human_review": 0,
         "tagged": 0,
     }
     tag_counts: dict[str, int] = {}
@@ -310,6 +324,8 @@ def compute_triage_summary(
                     "truncated_thinking",
                     "latency_outlier",
                     "errors_only",
+                    "critical_harm",
+                    "needs_human_review",
                     "tagged",
                 )
                 for filter_key in filter_keys:

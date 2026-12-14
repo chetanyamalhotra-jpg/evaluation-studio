@@ -23,7 +23,13 @@ from eval_studio.receipts.triage import (
 )
 from eval_studio.receipts.verify import verify_receipt
 from eval_studio.stats.aggregation import mcnemar_test
-from eval_studio.stats.bootstrap import paired_bootstrap_test
+from eval_studio.stats.inference import (
+    apply_multiplicity_correction,
+    cluster_bootstrap_ci,
+    compute_repeat_variance_from_samples,
+    detect_cluster_ids,
+    paired_cluster_bootstrap_test,
+)
 from eval_studio.stats.noise_floor import measure_noise_floor
 from eval_studio.tasks.loader import load_task_spec
 from eval_studio.tasks.slice_export import export_slice_as_byot_task
@@ -34,6 +40,7 @@ from eval_studio.web.schemas import (
     CompareRequest,
     CompareResponse,
     CompareRunSummary,
+    InterJudgeAgreementSummary,
     ItemDiff,
     McNemarSummary,
     MetricCoverageDiffResponse,
@@ -57,6 +64,7 @@ from eval_studio.web.schemas import (
     SliceExportRequest,
     SliceExportResponse,
     TriageSummaryResponse,
+    VarianceDecompositionSummary,
     VerifyReceiptResponse,
 )
 from eval_studio.web.server import (
@@ -224,6 +232,8 @@ def list_receipts(state: StateDep) -> ReceiptsListResponse:
                 source_paper_sha256=manifest.source_paper_sha256,
                 audit_flags=list(manifest.audit_flags),
                 reportable=manifest.reportable,
+                safety_gate_passed=manifest.safety_gate_passed,
+                critical_harm_count=manifest.critical_harm_count,
             )
         )
 
@@ -300,11 +310,36 @@ def compare_receipts_endpoint(
     )
 
     for rid, rdir, manifest, samples in loaded:
+        cids_run, ckey_run = detect_cluster_ids(samples, cluster_by=payload.cluster_by)
+        n_clusters_run = len(set(cids_run)) if cids_run else None
+        use_cluster_run = (
+            payload.bootstrap_mode == "cluster"
+            or (payload.bootstrap_mode == "auto" and ckey_run is not None)
+        )
         metric_entries: dict[str, CompareMetricEntry] = {}
         for m_name, m_sum in manifest.metrics.items():
             se = m_sum.stderr if m_sum.stderr is not None else 0.0
             ci_low = m_sum.value - 1.96 * se
             ci_high = m_sum.value + 1.96 * se
+            if (
+                use_cluster_run
+                and samples
+                and n_clusters_run is not None
+                and n_clusters_run < len(samples)
+            ):
+                pairs = [
+                    (sc, cid)
+                    for s, cid in zip(samples, cids_run, strict=True)
+                    if (sc := _flatten_sample_scores(s).get(m_name)) is not None
+                ]
+                if pairs:
+                    cres = cluster_bootstrap_ci(
+                        [p[0] for p in pairs],
+                        [p[1] for p in pairs],
+                        bootstrap_iters=payload.bootstrap_iters,
+                    )
+                    ci_low = cres.ci_low
+                    ci_high = cres.ci_high
             metric_entries[m_name] = CompareMetricEntry(
                 value=m_sum.value,
                 stderr=m_sum.stderr,
@@ -322,6 +357,30 @@ def compare_receipts_endpoint(
         ]
         mean_latency = (sum(latencies) / len(latencies)) if latencies else None
 
+        prim = _primary_metric_name(manifest)
+        var_raw = manifest.variance_decomposition
+        if var_raw is None:
+            v_res = compute_repeat_variance_from_samples(samples, prim)
+            if v_res is not None:
+                var_raw = {
+                    "within_item_variance": v_res.within_item_variance,
+                    "between_item_variance": v_res.between_item_variance,
+                    "total_variance": v_res.total_variance,
+                    "icc": v_res.icc,
+                    "n_items": v_res.n_items,
+                    "mean_repeats": v_res.mean_repeats,
+                }
+        var_summary = (
+            VarianceDecompositionSummary.model_validate(var_raw)
+            if isinstance(var_raw, dict)
+            else None
+        )
+        ija_summary = (
+            InterJudgeAgreementSummary.model_validate(manifest.inter_judge_agreement)
+            if isinstance(manifest.inter_judge_agreement, dict)
+            else None
+        )
+
         runs_out.append(
             CompareRunSummary(
                 receipt_id=rid,
@@ -337,6 +396,14 @@ def compare_receipts_endpoint(
                 source_paper_path=manifest.source_paper_path,
                 audit_flags=list(manifest.audit_flags),
                 reportable=manifest.reportable,
+                safety_gate_passed=manifest.safety_gate_passed,
+                critical_harm_count=manifest.critical_harm_count,
+                critical_harm_rate=manifest.critical_harm_rate,
+                severity_weighted_score=manifest.severity_weighted_score,
+                inter_judge_agreement=ija_summary,
+                variance_decomposition=var_summary,
+                n_clusters=n_clusters_run,
+                cluster_by=ckey_run,
                 metrics=metric_entries,
             )
         )
@@ -426,10 +493,34 @@ def compare_receipts_endpoint(
         if not scores_a:
             continue
 
-        pb = paired_bootstrap_test(
+        nf = measure_noise_floor(decisions_a, decisions_b, perturbation="model_comparison")
+        nf_summary = NoiseFloorResponse(
+            n_decisions=nf.n_decisions,
+            n_flips=nf.n_flips,
+            flip_rate=nf.flip_rate,
+            perturbation=nf.perturbation,
+        )
+
+        base_cids, base_ckey = detect_cluster_ids(base_samples, cluster_by=payload.cluster_by)
+        base_cmap = {
+            s.sample_id: cid for s, cid in zip(base_samples, base_cids, strict=True)
+        }
+        use_cluster = (
+            payload.bootstrap_mode == "cluster"
+            or (payload.bootstrap_mode == "auto" and base_ckey is not None)
+        )
+        pair_clusters = [
+            base_cmap.get(sid, sid)
+            for sid in common_ids
+            if metric_name in _flatten_sample_scores(base_by_id[sid])
+            and metric_name in _flatten_sample_scores(chal_by_id[sid])
+        ]
+        pb = paired_cluster_bootstrap_test(
             scores_a,
             scores_b,
+            cluster_ids=pair_clusters if use_cluster else None,
             bootstrap_iters=payload.bootstrap_iters,
+            noise_floor=(nf.flip_rate * 0.25) if nf.flip_rate > 0.0 else 0.0,
         )
         pb_summary = PairedBootstrapSummary(
             mean_delta=pb.mean_delta,
@@ -443,6 +534,7 @@ def compare_receipts_endpoint(
         )
 
         mcnemar_summary: McNemarSummary | None = None
+        raw_p = pb.p_value
         if _is_binary_scores(scores_a) and _is_binary_scores(scores_b):
             mc = mcnemar_test(scores_a, scores_b)
             mcnemar_summary = McNemarSummary(
@@ -454,16 +546,9 @@ def compare_receipts_endpoint(
                 exact=mc.exact,
                 delta=mc.delta,
             )
+            raw_p = mc.p_value
 
-        nf = measure_noise_floor(decisions_a, decisions_b, perturbation="model_comparison")
-        nf_summary = NoiseFloorResponse(
-            n_decisions=nf.n_decisions,
-            n_flips=nf.n_flips,
-            flip_rate=nf.flip_rate,
-            perturbation=nf.perturbation,
-        )
-
-        unresolved = not pb.significant
+        unresolved = pb.unresolved
         pairwise_out.append(
             PairwiseComparison(
                 baseline_id=base_rid,
@@ -472,10 +557,27 @@ def compare_receipts_endpoint(
                 paired_bootstrap=pb_summary,
                 mcnemar=mcnemar_summary,
                 noise_floor=nf_summary,
+                p_value_raw=raw_p,
+                bootstrap_mode=pb.bootstrap_mode,
+                n_clusters=pb.n_clusters,
+                cluster_by=base_ckey,
                 unresolved=unresolved,
                 item_diffs=item_diffs,
             )
         )
+
+    if pairwise_out:
+        mult = apply_multiplicity_correction(
+            [p.p_value_raw if p.p_value_raw is not None else 1.0 for p in pairwise_out]
+        )
+        for idx, pair in enumerate(pairwise_out):
+            pairwise_out[idx] = pair.model_copy(
+                update={
+                    "p_adj_bh": mult.p_adj_bh[idx],
+                    "p_adj_holm": mult.p_adj_holm[idx],
+                    "multiplicity_flipped": mult.multiplicity_flipped[idx],
+                }
+            )
 
     category_breakdown: list[CategoryBreakdownEntry] = []
     for (group, category), by_run in sorted(cat_scores.items()):

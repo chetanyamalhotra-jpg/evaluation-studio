@@ -20,7 +20,11 @@ from fastapi.responses import StreamingResponse
 from eval_studio.cache.run_state import RunStateStore
 from eval_studio.core.config import EvalRunConfig, RuntimeLimits
 from eval_studio.core.execution import validate_filter_names
-from eval_studio.core.runner import build_judge_from_args, run_evaluation
+from eval_studio.core.runner import (
+    build_judge_from_args,
+    build_judge_jury_from_args,
+    run_evaluation,
+)
 from eval_studio.core.schema import OlmesConfig, validate_thinking_output_type
 from eval_studio.gateway.cost import CostBudgetExceededError, CostGuard
 from eval_studio.gateway.secrets import redact_object, redact_secrets
@@ -189,7 +193,16 @@ def _compute_cost_estimate(req: RunLaunchRequest, state: AppState) -> CostEstima
     out_price = spec_pricing.get("output_usd_per_1m", preset_out)
     judge_in_price = spec_pricing.get("judge_input_usd_per_1m", 0.0)
     judge_out_price = spec_pricing.get("judge_output_usd_per_1m", 0.0)
-    if req.judge_model:
+
+    jury_members = list(req.judge_jury)
+    if jury_members:
+        judge_in_price = 0.0
+        judge_out_price = 0.0
+        for jm in jury_members:
+            j_in, j_out = _lookup_preset_pricing(jm.model_id)
+            judge_in_price += j_in
+            judge_out_price += j_out
+    elif req.judge_model:
         j_in, j_out = _lookup_preset_pricing(req.judge_model)
         if judge_in_price == 0.0:
             judge_in_price = j_in
@@ -208,7 +221,11 @@ def _compute_cost_estimate(req: RunLaunchRequest, state: AppState) -> CostEstima
 
     repeats = max(req.repeats, int(spec.generation_kwargs.get("repeats", 1)))
     max_gen_toks = int(spec.generation_kwargs.get("max_gen_toks", 128))
-    judge_enabled = bool(req.judge_model) or bool(spec.metadata.get("judge_enabled", False))
+    judge_enabled = (
+        bool(jury_members)
+        or bool(req.judge_model)
+        or bool(spec.metadata.get("judge_enabled", False))
+    )
 
     guard = CostGuard(max_cost_usd=req.max_cost_usd)
     est = guard.estimate_run(
@@ -222,6 +239,35 @@ def _compute_cost_estimate(req: RunLaunchRequest, state: AppState) -> CostEstima
         judge_input_usd_per_1m=judge_in_price,
         judge_output_usd_per_1m=judge_out_price,
     )
+    judge_breakdown: list[dict[str, Any]] = []
+    if jury_members:
+        for jm in jury_members:
+            j_in, j_out = _lookup_preset_pricing(jm.model_id)
+            j_est = guard.estimate_run(
+                n_samples=n_samples,
+                avg_prompt_tokens=avg_prompt_tokens,
+                max_gen_toks=max_gen_toks,
+                repeats=1,
+                judge_enabled=True,
+                judge_input_usd_per_1m=j_in,
+                judge_output_usd_per_1m=j_out,
+            )
+            judge_breakdown.append(
+                {
+                    "model_id": jm.model_id,
+                    "base_url": jm.base_url,
+                    "estimated_usd": j_est.judge_usd,
+                }
+            )
+    elif req.judge_model:
+        judge_breakdown.append(
+            {
+                "model_id": req.judge_model,
+                "base_url": req.judge_base_url,
+                "estimated_usd": est.judge_usd,
+            }
+        )
+
     exceeds = req.max_cost_usd is not None and est.total_usd > req.max_cost_usd
     return CostEstimateResponse(
         n_samples=est.n_samples,
@@ -235,6 +281,7 @@ def _compute_cost_estimate(req: RunLaunchRequest, state: AppState) -> CostEstima
         judge_usd=est.judge_usd,
         total_usd=est.total_usd,
         exceeds_max_cost=exceeds,
+        judge_breakdown=judge_breakdown,
     )
 
 
@@ -367,15 +414,26 @@ async def launch_background_run(
         record.status = "running"
         run_store.update_run_status(run_id, status="running")
         try:
-            judge = (
-                build_judge_from_args(
+            if len(payload.judge_jury) >= 2:
+                judge: Any = build_judge_jury_from_args(
+                    [jm.model_id for jm in payload.judge_jury],
+                    judge_base_urls=[jm.base_url for jm in payload.judge_jury],
+                    aggregation=payload.jury_aggregation,
+                )
+            elif len(payload.judge_jury) == 1:
+                judge = build_judge_from_args(
+                    payload.judge_jury[0].model_id,
+                    judge_base_url=payload.judge_jury[0].base_url,
+                    fallback_judge_model=payload.fallback_judge_model,
+                )
+            elif payload.judge_model:
+                judge = build_judge_from_args(
                     payload.judge_model,
                     judge_base_url=payload.judge_base_url,
                     fallback_judge_model=payload.fallback_judge_model,
                 )
-                if payload.judge_model
-                else None
-            )
+            else:
+                judge = None
 
             effective_task_path = task_path
             temp_override_path: Path | None = None

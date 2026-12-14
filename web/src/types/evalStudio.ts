@@ -147,6 +147,7 @@ export interface ScoredSample {
   doc_hash: string | null;
   prompt_hash: string | null;
   target_hash: string | null;
+  metadata?: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +321,9 @@ export interface CalibrateRequest {
   jsonl_text?: string;
   rows?: CalibrationRow[];
   threshold?: number;
+  observed_pass_rate?: number | null;
+  positive_label?: string | number | null;
+  multi_rater_matrix?: Array<Array<string | number | null>> | null;
 }
 
 export interface CalibrateResponse {
@@ -329,6 +333,19 @@ export interface CalibrateResponse {
   passed_threshold: boolean;
   threshold: number;
   status: "ALIGNED" | "UNALIGNED";
+  gwets_ac1?: number;
+  krippendorffs_alpha?: number | null;
+  tp?: number;
+  fp?: number;
+  tn?: number;
+  fn?: number;
+  sensitivity?: number | null;
+  sensitivity_ci?: [number, number] | null;
+  specificity?: number | null;
+  specificity_ci?: [number, number] | null;
+  rogan_gladen_accuracy?: number | null;
+  rogan_gladen_ci?: [number, number] | null;
+  warnings?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +389,17 @@ export type CompiledItem = ExtractedItem;
 export interface RejectedItemEntry {
   item: ExtractedItem;
   reasons: string[];
+}
+
+export interface JudgeJuryMemberSpec {
+  model_id: string;
+  base_url?: string | null;
+}
+
+export interface JudgeBreakdownItem {
+  model_id: string;
+  base_url?: string | null;
+  estimated_usd: number;
 }
 
 export interface PaperSampleSummary {
@@ -481,6 +509,8 @@ export interface RunLaunchRequest {
   failed_mode?: "errors" | "metric";
   continue_on_error?: boolean;
   pricing_override?: PricingOverride | null;
+  judge_jury?: JudgeJuryMemberSpec[];
+  jury_aggregation?: "majority" | "mean";
 }
 
 export interface CostEstimateResponse {
@@ -495,6 +525,7 @@ export interface CostEstimateResponse {
   judge_usd: number;
   total_usd: number;
   exceeds_max_cost: boolean;
+  judge_breakdown?: JudgeBreakdownItem[];
 }
 
 export type RunStatus =
@@ -581,6 +612,8 @@ export interface QuickCompareRequest {
   judge_model?: string;
   judge_base_url?: string;
   fallback_judge_model?: string;
+  judge_jury?: JudgeJuryMemberSpec[];
+  jury_aggregation?: "majority" | "mean";
   max_cost_usd?: number | null;
   concurrency?: number;
 }
@@ -822,6 +855,14 @@ export interface ReceiptManifest {
   metric_diff?: MetricCoverageDiff | null;
   audit_flags?: string[];
   reportable?: boolean;
+  critical_harm_count?: number;
+  critical_harm_rate?: number;
+  severity_weighted_score?: number | null;
+  safety_gate_passed?: boolean;
+  max_critical_harm_failures?: number;
+  inter_judge_agreement?: InterJudgeAgreementSummary | null;
+  variance_decomposition?: VarianceDecompositionSummary | null;
+  cluster_metadata?: { cluster_by?: string; n_clusters?: number } | null;
   manifest_sha256: string;
 }
 
@@ -843,6 +884,8 @@ export interface ReceiptListItem {
   source_paper_sha256?: string | null;
   audit_flags?: string[];
   reportable?: boolean;
+  safety_gate_passed?: boolean;
+  critical_harm_count?: number;
   verified?: boolean | null;
 }
 
@@ -904,6 +947,8 @@ export interface CompareRequest {
   receipt_ids: string[];
   baseline_id?: string;
   bootstrap_iters?: number;
+  cluster_by?: string | null;
+  bootstrap_mode?: "auto" | "iid" | "cluster";
 }
 export type CompareReceiptsRequest = CompareRequest;
 
@@ -914,6 +959,24 @@ export interface CompareMetricEntry {
   ci_high: number;
   n_samples: number;
   unresolved: boolean;
+}
+
+export interface VarianceDecompositionSummary {
+  within_item_variance: number;
+  between_item_variance: number;
+  total_variance: number;
+  icc: number;
+  n_items: number;
+  mean_repeats: number;
+}
+
+export interface InterJudgeAgreementSummary {
+  n_judges: number;
+  judge_models: string[];
+  n_samples: number;
+  escalation_count: number;
+  gwets_ac1?: number | null;
+  krippendorffs_alpha?: number | null;
 }
 
 export interface CompareRunSummary {
@@ -930,6 +993,14 @@ export interface CompareRunSummary {
   source_paper_path?: string | null;
   audit_flags?: string[];
   reportable?: boolean;
+  safety_gate_passed?: boolean;
+  critical_harm_count?: number;
+  critical_harm_rate?: number;
+  severity_weighted_score?: number | null;
+  inter_judge_agreement?: InterJudgeAgreementSummary | null;
+  variance_decomposition?: VarianceDecompositionSummary | null;
+  n_clusters?: number | null;
+  cluster_by?: string | null;
   metrics: Record<string, CompareMetricEntry>;
 }
 
@@ -971,6 +1042,13 @@ export interface PairwiseComparison {
   paired_bootstrap: PairedBootstrapSummary;
   mcnemar: McNemarSummary | null;
   noise_floor: NoiseFloorResponse | null;
+  p_value_raw?: number | null;
+  p_adj_bh?: number | null;
+  p_adj_holm?: number | null;
+  multiplicity_flipped?: boolean;
+  bootstrap_mode?: "iid" | "cluster";
+  n_clusters?: number | null;
+  cluster_by?: string | null;
   unresolved: boolean;
   item_diffs: ItemDiff[];
 }
@@ -1053,6 +1131,8 @@ export type SingleTriageFilter =
   | "truncated_thinking"
   | "latency_outlier"
   | "errors_only"
+  | "critical_harm"
+  | "needs_human_review"
   | "tagged";
 
 export type PairwiseTriageFilter =
@@ -1121,6 +1201,8 @@ export interface ExportDeliverableRequest {
   baseline_id?: string | null;
   metrics?: string[] | null;
   include_unreportable?: boolean;
+  cluster_by?: string | null;
+  bootstrap_mode?: "auto" | "iid" | "cluster";
 }
 
 export interface ExportTablesResponse {

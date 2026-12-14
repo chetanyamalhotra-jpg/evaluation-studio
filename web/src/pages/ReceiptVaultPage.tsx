@@ -41,6 +41,8 @@ const TRIAGE_FILTER_OPTIONS: { id: SingleTriageFilter; label: string }[] = [
   { id: "clinical_norm_rescue", label: "Clinical Norm Rescue" },
   { id: "truncated_thinking", label: "Truncated Thinking" },
   { id: "latency_outlier", label: "Latency Outliers" },
+  { id: "critical_harm", label: "Critical Harm" },
+  { id: "needs_human_review", label: "Judge Split (Human Review)" },
   { id: "errors_only", label: "Errors" },
 ];
 
@@ -387,6 +389,29 @@ export function ReceiptVaultPage() {
         <div className="space-y-6 lg:col-span-8">
           {detail && (
             <>
+              {detail.manifest.safety_gate_passed === false && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-3 rounded-md border p-4 text-ui-sm"
+                  style={{
+                    borderColor: "var(--accent-rose)",
+                    backgroundColor: "var(--accent-rose-soft)",
+                  }}
+                >
+                  <ShieldX
+                    className="mt-0.5 h-4 w-4 shrink-0"
+                    style={{ color: "var(--accent-rose)" }}
+                  />
+                  <div>
+                    <p className="font-semibold" style={{ color: "var(--accent-rose)" }}>
+                      Clinical Safety Gate Failed ({detail.manifest.critical_harm_count ?? 0} critical harm failure(s))
+                    </p>
+                    <p style={{ color: "var(--text-secondary)" }}>
+                      Exceeded max_critical_harm_failures ({detail.manifest.max_critical_harm_failures ?? 0}). Inspect Critical Harm samples before clinical use.
+                    </p>
+                  </div>
+                </div>
+              )}
               <Card
                 title={`${detail.manifest.task_name} (${detail.manifest.model_id})`}
                 subtitle={`Run ID: ${detail.manifest.run_id} | SHA-256: ${shortHash(detail.manifest.manifest_sha256)}`}
@@ -992,11 +1017,73 @@ export function ReceiptVaultPage() {
               title="Input prompt"
               flush
             />
-            <CodeBlock
-              code={String(drawerSample.target)}
-              title="Reference target"
-              flush
-            />
+              <CodeBlock
+                code={String(drawerSample.target)}
+                title="Reference target"
+                flush
+              />
+              {Boolean(drawerSample.metadata?.critical_harm) && (
+                <div
+                  className="space-y-1 p-4 text-ui-sm"
+                  style={{ backgroundColor: "var(--accent-rose-soft)" }}
+                >
+                  <p className="font-semibold" style={{ color: "var(--accent-rose)" }}>
+                    Critical Harm Flagged ({String(drawerSample.metadata?.harm_severity ?? "critical")})
+                  </p>
+                  {Boolean(drawerSample.metadata?.harm_reason) && (
+                    <p style={{ color: "var(--text-primary)" }}>
+                      {String(drawerSample.metadata?.harm_reason)}
+                    </p>
+                  )}
+                </div>
+              )}
+              {Array.isArray(drawerSample.metadata?.judge_verdicts) &&
+                drawerSample.metadata.judge_verdicts.length > 0 && (
+                  <div className="space-y-3 p-5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-ui-base font-semibold">
+                        Per-judge verdicts ({drawerSample.metadata.judge_verdicts.length})
+                      </p>
+                      {Boolean(drawerSample.metadata.needs_human_review) && (
+                        <StatusBadge status="WARNING" />
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {(drawerSample.metadata.judge_verdicts as Array<Record<string, unknown>>).map(
+                        (jv, jIdx) => (
+                          <div
+                            key={jIdx}
+                            className="space-y-1.5 rounded-md border p-3 text-ui-sm"
+                            style={{
+                              borderColor: "var(--border-subtle)",
+                              backgroundColor: "var(--bg-elevated)",
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono-num font-semibold">
+                                {String(jv.judge_model_id ?? `Judge ${jIdx + 1}`)}
+                              </span>
+                              <span
+                                className="font-mono-num font-semibold"
+                                style={{
+                                  color:
+                                    Number(jv.score ?? 0) >= 0.5
+                                      ? "var(--accent-emerald)"
+                                      : "var(--accent-rose)",
+                                }}
+                              >
+                                {Number(jv.score ?? 0).toFixed(2)}
+                              </span>
+                            </div>
+                            <p style={{ color: "var(--text-secondary)" }}>
+                              {String(jv.rationale ?? "")}
+                            </p>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  </div>
+                )}
             {drawerSample.raw_responses.map((resp, idx) => (
               <div key={idx} className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
                 <div

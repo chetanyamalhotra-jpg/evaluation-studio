@@ -78,6 +78,8 @@ def export_tables_endpoint(
             baseline_id=payload.baseline_id,
             metrics=payload.metrics,
             include_unreportable=payload.include_unreportable,
+            cluster_by=payload.cluster_by,
+            bootstrap_mode=payload.bootstrap_mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
@@ -110,6 +112,8 @@ def export_html_endpoint(
             metrics=payload.metrics,
             include_unreportable=payload.include_unreportable,
             triage_store=store,
+            cluster_by=payload.cluster_by,
+            bootstrap_mode=payload.bootstrap_mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
@@ -141,6 +145,8 @@ def export_bundle_endpoint(
             metrics=payload.metrics,
             include_unreportable=payload.include_unreportable,
             triage_store=store,
+            cluster_by=payload.cluster_by,
+            bootstrap_mode=payload.bootstrap_mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None

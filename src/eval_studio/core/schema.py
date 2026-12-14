@@ -202,6 +202,9 @@ class TaskSpec(BaseModel):
     filter_ensembles: list[FilterEnsembleSpec] = Field(default_factory=list)
     generation_kwargs: dict[str, Any] = Field(default_factory=dict)
     unsafe_code: bool = False
+    severity: Literal["none", "minor", "moderate", "major", "critical"] | None = None
+    harm_weight: float | None = Field(default=None, ge=0.0)
+    max_critical_harm_failures: int = Field(default=0, ge=0)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -377,3 +380,4 @@ class ScoredSample(BaseModel):
     doc_hash: str | None = None
     prompt_hash: str | None = None
     target_hash: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)

@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from eval_studio.core.registry import get_registry
 from eval_studio.core.schema import Sample, TaskSpec, TrustTier
 from eval_studio.gateway.secrets import contains_secret, redact_object, redact_secrets
-from eval_studio.scoring.calibrate import cohens_kappa
+from eval_studio.scoring.calibrate import compute_calibration_report
 from eval_studio.tasks.importers import (
     import_hf_dataset,
     list_starter_templates,
@@ -824,6 +824,9 @@ async def calibrate_judge(request: Request) -> CalibrateResponse:
     judge_labels: list[str | int] = []
     human_labels: list[str | int] = []
     threshold = 0.40
+    obs_pass_rate: float | None = None
+    pos_label: str | int | None = None
+    multi_matrix: list[list[str | int | float | None]] | None = None
 
     if "multipart/form-data" in content_type:
         form = await request.form()
@@ -868,6 +871,9 @@ async def calibrate_judge(request: Request) -> CalibrateResponse:
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from None
         threshold = body.threshold
+        obs_pass_rate = body.observed_pass_rate
+        pos_label = body.positive_label
+        multi_matrix = body.multi_rater_matrix
         if body.rows is not None:
             for row in body.rows:
                 judge_labels.append(_coerce_calibration_label(row.judge_label))
@@ -886,20 +892,36 @@ async def calibrate_judge(request: Request) -> CalibrateResponse:
             detail="Calibration input contains no labeled rows.",
         )
 
-    kappa = cohens_kappa(judge_labels, human_labels)
-    raw_agreement = sum(
-        1 for j, h in zip(judge_labels, human_labels, strict=True) if j == h
-    ) / len(judge_labels)
-    passed = (kappa + 1e-12) >= threshold
-    status: Literal["ALIGNED", "UNALIGNED"] = "ALIGNED" if passed else "UNALIGNED"
+    rep = compute_calibration_report(
+        judge_labels,
+        human_labels,
+        threshold=threshold,
+        observed_pass_rate=obs_pass_rate,
+        positive_label=pos_label,
+        multi_rater_matrix=multi_matrix,
+    )
+    status: Literal["ALIGNED", "UNALIGNED"] = "ALIGNED" if rep.passed_threshold else "UNALIGNED"
 
     return CalibrateResponse(
-        n_samples=len(judge_labels),
-        cohens_kappa=kappa,
-        raw_agreement=raw_agreement,
-        passed_threshold=passed,
-        threshold=threshold,
+        n_samples=rep.n_samples,
+        cohens_kappa=rep.cohens_kappa,
+        raw_agreement=rep.raw_agreement,
+        passed_threshold=rep.passed_threshold,
+        threshold=rep.threshold,
         status=status,
+        gwets_ac1=rep.gwets_ac1,
+        krippendorffs_alpha=rep.krippendorffs_alpha,
+        tp=rep.tp,
+        fp=rep.fp,
+        tn=rep.tn,
+        fn=rep.fn,
+        sensitivity=rep.sensitivity,
+        sensitivity_ci=list(rep.sensitivity_ci) if rep.sensitivity_ci else None,
+        specificity=rep.specificity,
+        specificity_ci=list(rep.specificity_ci) if rep.specificity_ci else None,
+        rogan_gladen_accuracy=rep.rogan_gladen_accuracy,
+        rogan_gladen_ci=list(rep.rogan_gladen_ci) if rep.rogan_gladen_ci else None,
+        warnings=rep.warnings,
     )
 
 

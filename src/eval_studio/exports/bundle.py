@@ -9,6 +9,7 @@ import zipfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from eval_studio.cache.triage_store import TriageStore
 from eval_studio.exports.html_report import build_standalone_html_report
@@ -38,6 +39,8 @@ def build_reproducibility_bundle(
     metrics: Sequence[str] | None = None,
     include_unreportable: bool = False,
     triage_store: TriageStore | None = None,
+    cluster_by: str | None = None,
+    bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto",
 ) -> bytes:
     """Create a tamper-verifiable OSF reproducibility .zip archive with BUNDLE_SHA256SUMS.txt."""
     loaded, excluded_ids, warnings = load_receipts_for_export(
@@ -49,6 +52,8 @@ def build_reproducibility_bundle(
         baseline_id=baseline_id,
         metrics=metrics,
         include_unreportable=include_unreportable,
+        cluster_by=cluster_by,
+        bootstrap_mode=bootstrap_mode,
     )
     html_report = build_standalone_html_report(
         receipt_dirs,
@@ -56,6 +61,8 @@ def build_reproducibility_bundle(
         metrics=metrics,
         include_unreportable=include_unreportable,
         triage_store=triage_store,
+        cluster_by=cluster_by,
+        bootstrap_mode=bootstrap_mode,
     )
     store = triage_store or TriageStore()
     receipt_ids = [b.receipt_id for b in loaded]
@@ -76,9 +83,11 @@ def build_reproducibility_bundle(
         "",
     ]
     for b in loaded:
+        gate_str = "PASS" if b.manifest.safety_gate_passed else "FAILED"
         readme_lines.append(
             f"- `{b.receipt_id}` (`{b.manifest.model_id}` on `{b.manifest.task_name}`, "
-            f"reportable={b.manifest.reportable})"
+            f"reportable={b.manifest.reportable}, safety_gate={gate_str}, "
+            f"critical_harm={b.manifest.critical_harm_count})"
         )
     if excluded_ids:
         readme_lines.extend(

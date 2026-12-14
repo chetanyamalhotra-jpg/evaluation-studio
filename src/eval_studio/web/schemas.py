@@ -241,10 +241,13 @@ class CalibrateRequest(BaseModel):
     jsonl_text: str | None = None
     rows: list[CalibrationRow] | None = None
     threshold: float = Field(default=0.40, ge=-1.0, le=1.0)
+    observed_pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    positive_label: str | int | None = None
+    multi_rater_matrix: list[list[str | int | float | None]] | None = None
 
 
 class CalibrateResponse(BaseModel):
-    """Cohen's kappa calibration report."""
+    """Calibration report with kappa, Gwet's AC1, Krippendorff's alpha, TPR/TNR & Rogan-Gladen."""
 
     n_samples: int
     cohens_kappa: float
@@ -252,6 +255,19 @@ class CalibrateResponse(BaseModel):
     passed_threshold: bool
     threshold: float
     status: Literal["ALIGNED", "UNALIGNED"]
+    gwets_ac1: float = 0.0
+    krippendorffs_alpha: float | None = None
+    tp: int = 0
+    fp: int = 0
+    tn: int = 0
+    fn: int = 0
+    sensitivity: float | None = None
+    sensitivity_ci: list[float] | None = None
+    specificity: float | None = None
+    specificity_ci: list[float] | None = None
+    rogan_gladen_accuracy: float | None = None
+    rogan_gladen_ci: list[float] | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +384,15 @@ class PricingOverride(BaseModel):
     judge_output_usd_per_1m: float | None = Field(default=None, ge=0.0)
 
 
+class JudgeJuryMemberSpec(BaseModel):
+    """Single judge specification inside a 2-3 member MultiJudgeJury."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    model_id: str = Field(min_length=1)
+    base_url: str | None = None
+
+
 class RunLaunchRequest(BaseModel):
     """Request to estimate or launch an evaluation run."""
 
@@ -380,6 +405,8 @@ class RunLaunchRequest(BaseModel):
     judge_model: str | None = None
     judge_base_url: str | None = None
     fallback_judge_model: str | None = None
+    judge_jury: list[JudgeJuryMemberSpec] = Field(default_factory=list, max_length=3)
+    jury_aggregation: Literal["majority", "mean"] = "majority"
     limit: int | None = Field(default=None, ge=1)
     repeats: int = Field(default=1, ge=1, le=32)
     concurrency: int = Field(default=1, ge=1, le=64)
@@ -414,6 +441,7 @@ class CostEstimateResponse(BaseModel):
     judge_usd: float
     total_usd: float
     exceeds_max_cost: bool
+    judge_breakdown: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class RunLaunchResponse(BaseModel):
@@ -532,6 +560,8 @@ class QuickCompareRequest(BaseModel):
     judge_model: str | None = None
     judge_base_url: str | None = None
     fallback_judge_model: str | None = None
+    judge_jury: list[JudgeJuryMemberSpec] = Field(default_factory=list, max_length=3)
+    jury_aggregation: Literal["majority", "mean"] = "majority"
     max_cost_usd: float | None = Field(default=1.0, ge=0.0)
     concurrency: int = Field(default=1, ge=1, le=16)
 
@@ -557,6 +587,7 @@ class QuickCompareEstimateResponse(BaseModel):
     judge_usd: float
     total_usd: float
     exceeds_max_cost: bool
+    judge_breakdown: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class QuickCompareLaunchResponse(BaseModel):
@@ -653,6 +684,8 @@ class ReceiptListItem(BaseModel):
     source_paper_sha256: str | None = None
     audit_flags: list[str] = Field(default_factory=list)
     reportable: bool = True
+    safety_gate_passed: bool = True
+    critical_harm_count: int = 0
     verified: bool | None = None
 
 
@@ -766,6 +799,8 @@ class ExportDeliverableRequest(BaseModel):
     baseline_id: str | None = None
     metrics: list[str] | None = None
     include_unreportable: bool = False
+    cluster_by: str | None = None
+    bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto"
 
 
 class ExportTablesResponse(BaseModel):
@@ -855,6 +890,8 @@ class CompareRequest(BaseModel):
     receipt_ids: list[str] = Field(min_length=1)
     baseline_id: str | None = None
     bootstrap_iters: int = Field(default=1000, ge=1, le=20000)
+    cluster_by: str | None = None
+    bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto"
 
 
 class CompareMetricEntry(BaseModel):
@@ -868,8 +905,30 @@ class CompareMetricEntry(BaseModel):
     unresolved: bool
 
 
+class VarianceDecompositionSummary(BaseModel):
+    """Within-item vs. between-item repeat variance summary."""
+
+    within_item_variance: float
+    between_item_variance: float
+    total_variance: float
+    icc: float
+    n_items: int
+    mean_repeats: float
+
+
+class InterJudgeAgreementSummary(BaseModel):
+    """Multi-judge jury inter-rater agreement and escalation summary."""
+
+    n_judges: int
+    judge_models: list[str] = Field(default_factory=list)
+    n_samples: int
+    escalation_count: int
+    gwets_ac1: float | None = None
+    krippendorffs_alpha: float | None = None
+
+
 class CompareRunSummary(BaseModel):
-    """Per-run summary metrics, cost, tokens, and latency for multi-run comparison."""
+    """Per-run summary metrics, cost, tokens, safety gate, and latency."""
 
     receipt_id: str
     run_id: str
@@ -884,6 +943,14 @@ class CompareRunSummary(BaseModel):
     source_paper_path: str | None = None
     audit_flags: list[str] = Field(default_factory=list)
     reportable: bool = True
+    safety_gate_passed: bool = True
+    critical_harm_count: int = 0
+    critical_harm_rate: float = 0.0
+    severity_weighted_score: float | None = None
+    inter_judge_agreement: InterJudgeAgreementSummary | None = None
+    variance_decomposition: VarianceDecompositionSummary | None = None
+    n_clusters: int | None = None
+    cluster_by: str | None = None
     metrics: dict[str, CompareMetricEntry]
 
 
@@ -933,6 +1000,13 @@ class PairwiseComparison(BaseModel):
     paired_bootstrap: PairedBootstrapSummary
     mcnemar: McNemarSummary | None = None
     noise_floor: NoiseFloorResponse | None = None
+    p_value_raw: float | None = None
+    p_adj_bh: float | None = None
+    p_adj_holm: float | None = None
+    multiplicity_flipped: bool = False
+    bootstrap_mode: Literal["iid", "cluster"] = "iid"
+    n_clusters: int | None = None
+    cluster_by: str | None = None
     unresolved: bool
     item_diffs: list[ItemDiff]
 

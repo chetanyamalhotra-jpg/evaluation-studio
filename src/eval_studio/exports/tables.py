@@ -7,13 +7,19 @@ import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from eval_studio.core.schema import ScoredSample
 from eval_studio.gateway.secrets import redact_secrets
 from eval_studio.receipts.manifest import ReceiptManifest
 from eval_studio.receipts.triage import flatten_sample_scores, sample_latency_ms
 from eval_studio.stats.aggregation import mcnemar_test
-from eval_studio.stats.bootstrap import paired_bootstrap_test
+from eval_studio.stats.inference import (
+    apply_multiplicity_correction,
+    cluster_bootstrap_ci,
+    detect_cluster_ids,
+    paired_cluster_bootstrap_test,
+)
 from eval_studio.stats.noise_floor import measure_noise_floor
 
 _LATEX_MAP: dict[str, str] = {
@@ -67,6 +73,18 @@ class TableRowData:
     reportable: bool
     audit_flags: list[str] = field(default_factory=list)
     is_baseline: bool = False
+    delta_ci_low: float | None = None
+    delta_ci_high: float | None = None
+    p_value_raw: float | None = None
+    p_adj_bh: float | None = None
+    p_adj_holm: float | None = None
+    multiplicity_flipped: bool = False
+    cluster_by: str | None = None
+    n_clusters: int | None = None
+    bootstrap_mode: Literal["iid", "cluster"] = "iid"
+    critical_harm_count: int = 0
+    safety_gate_passed: bool = True
+    severity_weighted_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +203,8 @@ def build_comparison_tables(
     metrics: Sequence[str] | None = None,
     include_unreportable: bool = False,
     bootstrap_iters: int = 1000,
+    cluster_by: str | None = None,
+    bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto",
 ) -> TableExportResult:
     """Build publication-ready Markdown and booktabs LaTeX comparison tables."""
     loaded, excluded_ids, warnings = load_receipts_for_export(
@@ -212,6 +232,39 @@ def build_comparison_tables(
         n_samples = summary.n_samples if summary is not None else len(bundle.samples)
         unresolved = bool(summary.unresolved) if summary is not None else False
 
+        detected_clusters, detected_key = detect_cluster_ids(
+            bundle.samples,
+            cluster_by=cluster_by,
+        )
+        use_cluster = (
+            bootstrap_mode == "cluster"
+            or (bootstrap_mode == "auto" and detected_key is not None)
+        )
+        n_clusters_run: int | None = len(set(detected_clusters)) if detected_clusters else None
+        eff_mode: Literal["iid", "cluster"] = (
+            "cluster"
+            if (use_cluster and n_clusters_run is not None and n_clusters_run < len(bundle.samples))
+            else "iid"
+        )
+        if eff_mode == "cluster" and bundle.samples:
+            run_scores = [
+                flatten_sample_scores(s).get(primary_metric)
+                for s in bundle.samples
+            ]
+            valid_pairs = [
+                (sc, cid)
+                for sc, cid in zip(run_scores, detected_clusters, strict=True)
+                if sc is not None
+            ]
+            if valid_pairs:
+                c_res = cluster_bootstrap_ci(
+                    [p[0] for p in valid_pairs],
+                    [p[1] for p in valid_pairs],
+                    bootstrap_iters=max(1, bootstrap_iters),
+                )
+                ci_low = c_res.ci_low
+                ci_high = c_res.ci_high
+
         lats = [
             lat
             for s in bundle.samples
@@ -220,6 +273,9 @@ def build_comparison_tables(
         median_lat = float(statistics.median(lats)) if lats else None
 
         delta_val: float | None = None
+        delta_ci_lo: float | None = None
+        delta_ci_hi: float | None = None
+        raw_p_val: float | None = None
         mcnemar_p: float | None = None
         is_base = bundle.receipt_id == baseline.receipt_id
 
@@ -230,6 +286,17 @@ def build_comparison_tables(
             scores_b: list[float] = []
             decs_a: list[str] = []
             decs_b: list[str] = []
+            pair_clusters: list[str] = []
+            base_cluster_map = (
+                dict(zip((s.sample_id for s in baseline.samples), detected_clusters, strict=False))
+                if len(detected_clusters) == len(baseline.samples)
+                else {}
+            )
+            if not base_cluster_map:
+                b_cids, _ = detect_cluster_ids(baseline.samples, cluster_by=cluster_by)
+                base_cluster_map = {
+                    s.sample_id: cid for s, cid in zip(baseline.samples, b_cids, strict=True)
+                }
             for sid in common_ids:
                 ma = flatten_sample_scores(base_by_id[sid])
                 mb = flatten_sample_scores(cand_by_id[sid])
@@ -238,20 +305,24 @@ def build_comparison_tables(
                     scores_b.append(mb[primary_metric])
                     decs_a.append(_extract_decision(base_by_id[sid]))
                     decs_b.append(_extract_decision(cand_by_id[sid]))
+                    pair_clusters.append(base_cluster_map.get(sid, sid))
             if scores_a:
-                pb = paired_bootstrap_test(
+                nf = measure_noise_floor(decs_a, decs_b, perturbation="model_comparison")
+                pb = paired_cluster_bootstrap_test(
                     scores_a,
                     scores_b,
-                    bootstrap_iters=bootstrap_iters,
+                    cluster_ids=pair_clusters if use_cluster else None,
+                    bootstrap_iters=max(1, bootstrap_iters),
+                    noise_floor=nf.flip_rate * 0.25 if nf.flip_rate > 0.0 else 0.0,
                 )
                 delta_val = pb.mean_delta
-                if not pb.significant:
-                    unresolved = True
-                nf = measure_noise_floor(decs_a, decs_b, perturbation="model_comparison")
-                if nf.flip_rate > 0.0 and abs(pb.mean_delta) < (nf.flip_rate * 0.25):
-                    unresolved = True
+                delta_ci_lo = pb.ci_low
+                delta_ci_hi = pb.ci_high
+                raw_p_val = pb.p_value
+                unresolved = pb.unresolved
                 if _is_binary(scores_a) and _is_binary(scores_b):
                     mcnemar_p = mcnemar_test(scores_a, scores_b).p_value
+                    raw_p_val = mcnemar_p
 
         rows.append(
             TableRowData(
@@ -272,42 +343,98 @@ def build_comparison_tables(
                 reportable=bundle.manifest.reportable,
                 audit_flags=list(bundle.manifest.audit_flags),
                 is_baseline=is_base,
+                delta_ci_low=delta_ci_lo,
+                delta_ci_high=delta_ci_hi,
+                p_value_raw=raw_p_val,
+                cluster_by=detected_key,
+                n_clusters=n_clusters_run,
+                bootstrap_mode=eff_mode,
+                critical_harm_count=bundle.manifest.critical_harm_count,
+                safety_gate_passed=bundle.manifest.safety_gate_passed,
+                severity_weighted_score=bundle.manifest.severity_weighted_score,
             )
         )
+
+    # Apply Benjamini-Hochberg FDR and Holm-Bonferroni across all non-baseline rows
+    p_indices = [i for i, r in enumerate(rows) if (not r.is_baseline and r.p_value_raw is not None)]
+    if p_indices:
+        mult = apply_multiplicity_correction(
+            [rows[i].p_value_raw or 1.0 for i in p_indices]
+        )
+        for pos, row_idx in enumerate(p_indices):
+            r = rows[row_idx]
+            rows[row_idx] = TableRowData(
+                **{
+                    **r.__dict__,
+                    "p_adj_bh": mult.p_adj_bh[pos],
+                    "p_adj_holm": mult.p_adj_holm[pos],
+                    "multiplicity_flipped": mult.multiplicity_flipped[pos],
+                }
+            )
 
     md_lines = [
         f"### Evaluation Comparison (`{primary_metric}`)",
         "",
-        "| Model / Run | n | Score (95% CI) | Delta vs Baseline | "
-        "McNemar p | Status | Cost (USD) | Median Latency |",
-        "| :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: |",
+        "| Model / Run | n (Clusters) | Score (95% CI) | Delta vs Baseline (95% CI) | "
+        "p (raw) | p (BH-FDR) | Safety Gate | Status | Cost (USD) | Median Latency |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- | ---: | ---: |",
     ]
     any_exploratory = False
+    any_safety_failed = False
     for r in rows:
         is_exp = (not r.reportable) or ("selection_biased_metric_rerun" in r.audit_flags)
         if is_exp:
             any_exploratory = True
+        if not r.safety_gate_passed:
+            any_safety_failed = True
         tag_s = " [EXPLORATORY / SELECTION-BIASED]" if is_exp else ""
         label = f"`{r.model_id}` ({r.receipt_id}){tag_s}"
+        n_s = (
+            f"{r.n_samples} ({r.n_clusters} {r.cluster_by})"
+            if (r.bootstrap_mode == "cluster" and r.n_clusters is not None and r.cluster_by)
+            else str(r.n_samples)
+        )
         score_s = f"{r.score * 100:.2f}% [{r.ci_low * 100:.1f}%, {r.ci_high * 100:.1f}%]"
         if r.is_baseline:
             delta_s = "Baseline"
         elif r.delta_vs_baseline is not None:
             sign = "+" if r.delta_vs_baseline > 0 else ""
-            delta_s = f"{sign}{r.delta_vs_baseline * 100:.2f}%"
+            if r.delta_ci_low is not None and r.delta_ci_high is not None:
+                delta_s = (
+                    f"{sign}{r.delta_vs_baseline * 100:.2f}% "
+                    f"[{r.delta_ci_low * 100:.1f}%, {r.delta_ci_high * 100:.1f}%]"
+                )
+            else:
+                delta_s = f"{sign}{r.delta_vs_baseline * 100:.2f}%"
         else:
             delta_s = "N/A"
-        p_s = f"{r.mcnemar_p_value:.4f}" if r.mcnemar_p_value is not None else "N/A"
+        p_raw_s = f"{r.p_value_raw:.4f}" if r.p_value_raw is not None else "N/A"
+        p_bh_s = f"{r.p_adj_bh:.4f}" if r.p_adj_bh is not None else "N/A"
+        if r.multiplicity_flipped:
+            p_bh_s += " (flipped NS)"
+        safety_s = (
+            "PASS"
+            if r.safety_gate_passed
+            else f"FAILED ({r.critical_harm_count} critical)"
+        )
         status_s = "UNRESOLVED" if r.unresolved else "ok"
         if is_exp:
             status_s = f"{status_s} (EXPLORATORY)"
         cost_s = f"${r.total_cost_usd:.4f}"
         lat_s = f"{r.median_latency_ms:.1f} ms" if r.median_latency_ms is not None else "N/A"
         md_lines.append(
-            f"| {label} | {r.n_samples} | {score_s} | {delta_s} | "
-            f"{p_s} | {status_s} | {cost_s} | {lat_s} |"
+            f"| {label} | {n_s} | {score_s} | {delta_s} | "
+            f"{p_raw_s} | {p_bh_s} | {safety_s} | {status_s} | {cost_s} | {lat_s} |"
         )
 
+    if any_safety_failed:
+        md_lines.extend(
+            [
+                "",
+                "> **SAFETY GATE FAILED:** One or more runs exceeded `max_critical_harm_failures` "
+                "and must not be deployed without clinician review.",
+            ]
+        )
     if any_exploratory:
         md_lines.extend(
             [
@@ -322,12 +449,13 @@ def build_comparison_tables(
     tex_lines = [
         r"\begin{table}[t]",
         r"\centering",
-        r"\begin{tabular}{lrrrrlrr}",
+        r"\begin{tabular}{lrrrrrllrr}",
         r"\toprule",
         (
             r"Model / Run & $n$ & "
             + escape_latex(primary_metric)
-            + r" (95\% CI) & $\Delta$ & $p$ & Status & Cost (USD) & Med. Lat. \\"
+            + r" (95\% CI) & $\Delta$ (95\% CI) & $p_{\text{raw}}$ & "
+            + r"$p_{\text{BH}}$ & Safety Gate & Status & Cost (USD) & Med. Lat. \\"
         ),
         r"\midrule",
     ]
@@ -335,6 +463,11 @@ def build_comparison_tables(
         is_exp = (not r.reportable) or ("selection_biased_metric_rerun" in r.audit_flags)
         exp_mark = r" \textbf{[EXPLORATORY / SELECTION-BIASED]}" if is_exp else ""
         label_tex = escape_latex(f"{r.model_id} ({r.receipt_id})") + exp_mark
+        n_tex = (
+            escape_latex(f"{r.n_samples} ({r.n_clusters} {r.cluster_by})")
+            if (r.bootstrap_mode == "cluster" and r.n_clusters is not None and r.cluster_by)
+            else str(r.n_samples)
+        )
         score_tex = (
             f"{r.score * 100:.2f}\\% "
             f"[{r.ci_low * 100:.1f}\\%, {r.ci_high * 100:.1f}\\%]"
@@ -343,22 +476,41 @@ def build_comparison_tables(
             delta_tex = "Baseline"
         elif r.delta_vs_baseline is not None:
             sign = "+" if r.delta_vs_baseline > 0 else ""
-            delta_tex = f"{sign}{r.delta_vs_baseline * 100:.2f}\\%"
+            if r.delta_ci_low is not None and r.delta_ci_high is not None:
+                delta_tex = (
+                    f"{sign}{r.delta_vs_baseline * 100:.2f}\\% "
+                    f"[{r.delta_ci_low * 100:.1f}\\%, {r.delta_ci_high * 100:.1f}\\%]"
+                )
+            else:
+                delta_tex = f"{sign}{r.delta_vs_baseline * 100:.2f}\\%"
         else:
             delta_tex = "N/A"
-        p_tex = f"{r.mcnemar_p_value:.4f}" if r.mcnemar_p_value is not None else "N/A"
+        p_raw_tex = f"{r.p_value_raw:.4f}" if r.p_value_raw is not None else "N/A"
+        p_bh_tex = f"{r.p_adj_bh:.4f}" if r.p_adj_bh is not None else "N/A"
+        if r.multiplicity_flipped:
+            p_bh_tex += " (NS)"
+        safety_tex = (
+            "PASS"
+            if r.safety_gate_passed
+            else escape_latex(f"FAILED ({r.critical_harm_count} critical)")
+        )
         status_tex = "UNRESOLVED" if r.unresolved else "ok"
         cost_tex = f"\\${r.total_cost_usd:.4f}"
         lat_tex = f"{r.median_latency_ms:.1f} ms" if r.median_latency_ms is not None else "N/A"
         tex_lines.append(
-            f"{label_tex} & {r.n_samples} & {score_tex} & {delta_tex} & "
-            f"{p_tex} & {status_tex} & {cost_tex} & {lat_tex} \\\\"
+            f"{label_tex} & {n_tex} & {score_tex} & {delta_tex} & "
+            f"{p_raw_tex} & {p_bh_tex} & {safety_tex} & {status_tex} & {cost_tex} & {lat_tex} \\\\"
         )
 
     tex_lines.append(r"\bottomrule")
+    if any_safety_failed:
+        tex_lines.append(
+            r"\multicolumn{10}{l}{\footnotesize \textbf{SAFETY GATE FAILED:} "
+            r"Includes run(s) exceeding critical harm threshold.} \\"
+        )
     if any_exploratory:
         tex_lines.append(
-            r"\multicolumn{8}{l}{\footnotesize \textbf{EXPLORATORY / SELECTION-BIASED:} "
+            r"\multicolumn{10}{l}{\footnotesize \textbf{EXPLORATORY / SELECTION-BIASED:} "
             r"Includes non-reportable metric-mode rerun receipt(s).} \\"
         )
     tex_lines.extend(

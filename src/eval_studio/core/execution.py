@@ -36,7 +36,7 @@ from eval_studio.gateway.http import _run_coro_sync
 from eval_studio.gateway.secrets import redact_secrets
 from eval_studio.receipts.manifest import ReceiptManifest
 from eval_studio.scoring.filters import FilterEnsemble, build_olmes_dual_prompts
-from eval_studio.scoring.judge import LLMJudge
+from eval_studio.scoring.judge import LLMJudge, MultiJudgeJury
 
 FailedMode = Literal["errors", "metric"]
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -53,9 +53,15 @@ def _sha256_text(text: str) -> str:
 
 def sample_usage_totals(sample: ScoredSample) -> tuple[int, int, float]:
     """Return `(prompt_tokens, completion_tokens, cost_usd)` across a sample's raw responses."""
-    pt = sum(r.usage.prompt_tokens for r in sample.raw_responses)
-    ct = sum(r.usage.completion_tokens for r in sample.raw_responses)
-    cost = sum(float(r.metadata.get("cost_usd", 0.0)) for r in sample.raw_responses)
+    pt = sum(r.usage.prompt_tokens for r in sample.raw_responses) + int(
+        sample.metadata.get("judge_prompt_tokens", 0) or 0
+    )
+    ct = sum(r.usage.completion_tokens for r in sample.raw_responses) + int(
+        sample.metadata.get("judge_completion_tokens", 0) or 0
+    )
+    cost = sum(float(r.metadata.get("cost_usd", 0.0)) for r in sample.raw_responses) + float(
+        sample.metadata.get("judge_cost_usd", 0.0) or 0.0
+    )
     return pt, ct, cost
 
 
@@ -594,7 +600,7 @@ def execute_samples_bounded(
     think_end_token: str | None,
     dtype: str | None,
     quantization: str | None,
-    judge: LLMJudge | None,
+    judge: LLMJudge | MultiJudgeJury | None,
     preserved_by_id: Mapping[str, ScoredSample] | None,
     bypass_cache_sample_ids: AbstractSet[str],
     continue_on_error: bool,
@@ -950,7 +956,7 @@ def execute_olmes_bounded(
     think_end_token: str | None,
     dtype: str | None,
     quantization: str | None,
-    judge: LLMJudge | None,
+    judge: LLMJudge | MultiJudgeJury | None,
     olmes_preserved_by_fmt: Mapping[str, Mapping[str, ScoredSample]] | None,
     bypass_cache_sample_ids: AbstractSet[str],
     continue_on_error: bool,

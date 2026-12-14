@@ -27,6 +27,7 @@ from eval_studio.core.runner import (
     _score_sample,
     _write_receipt_bundle,
     build_judge_from_args,
+    build_judge_jury_from_args,
 )
 from eval_studio.core.schema import (
     EvalRequest,
@@ -46,7 +47,7 @@ from eval_studio.gateway.secrets import contains_secret, redact_object, redact_s
 from eval_studio.paper.compiler import sha256_file
 from eval_studio.receipts.manifest import ReceiptManifest, build_reproduce_command
 from eval_studio.receipts.verify import verify_receipt
-from eval_studio.scoring.judge import LLMJudge
+from eval_studio.scoring.judge import LLMJudge, MultiJudgeJury
 from eval_studio.tasks.validator import validate_task_spec
 from eval_studio.web.routes_byok import _PROVIDER_PRESETS
 from eval_studio.web.schemas import (
@@ -129,7 +130,18 @@ def estimate_quick_compare(req: QuickCompareRequest) -> QuickCompareEstimateResp
 
     judge_in_price = 0.0
     judge_out_price = 0.0
-    if req.judge_model:
+    jury_members = list(req.judge_jury)
+    judge_enabled = bool(jury_members) or bool(req.judge_model)
+    if jury_members:
+        for jm in jury_members:
+            j_lower = jm.model_id.strip().lower()
+            for preset in _PROVIDER_PRESETS:
+                for m in preset.models:
+                    if m.id.lower() == j_lower:
+                        judge_in_price += m.input_usd_per_1m
+                        judge_out_price += m.output_usd_per_1m
+                        break
+    elif req.judge_model:
         j_lower = req.judge_model.strip().lower()
         for preset in _PROVIDER_PRESETS:
             for m in preset.models:
@@ -152,7 +164,7 @@ def estimate_quick_compare(req: QuickCompareRequest) -> QuickCompareEstimateResp
             repeats=1,
             input_usd_per_1m=in_price,
             output_usd_per_1m=out_price,
-            judge_enabled=bool(req.judge_model),
+            judge_enabled=judge_enabled,
             judge_input_usd_per_1m=judge_in_price,
             judge_output_usd_per_1m=judge_out_price,
         )
@@ -208,7 +220,7 @@ def _score_quick_compare_cell(
     target: QuickCompareTargetSpec,
     filter_names: list[str],
     metrics_list: list[str],
-    judge: LLMJudge | None,
+    judge: LLMJudge | MultiJudgeJury | None,
 ) -> tuple[ScoredSample, dict[str, float], str]:
     ensembles = _build_qc_ensembles(
         filter_names,
@@ -313,15 +325,29 @@ def launch_quick_compare(
             )
             gateways.append(gw)
 
-        judge = (
-            build_judge_from_args(
+        if len(req.judge_jury) >= 2:
+            judge: LLMJudge | MultiJudgeJury | None = build_judge_jury_from_args(
+                [jm.model_id for jm in req.judge_jury],
+                judge_base_urls=[jm.base_url for jm in req.judge_jury],
+                aggregation=req.jury_aggregation,
+                cost_guard=cost_guard,
+            )
+        elif len(req.judge_jury) == 1:
+            judge = build_judge_from_args(
+                req.judge_jury[0].model_id,
+                judge_base_url=req.judge_jury[0].base_url,
+                fallback_judge_model=req.fallback_judge_model,
+                cost_guard=cost_guard,
+            )
+        elif req.judge_model:
+            judge = build_judge_from_args(
                 req.judge_model,
                 judge_base_url=req.judge_base_url,
                 fallback_judge_model=req.fallback_judge_model,
+                cost_guard=cost_guard,
             )
-            if req.judge_model
-            else None
-        )
+        else:
+            judge = None
 
         sem = asyncio.Semaphore(max(1, req.concurrency))
         stop_event = asyncio.Event()

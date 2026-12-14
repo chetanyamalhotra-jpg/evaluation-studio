@@ -56,6 +56,8 @@ export function QuickComparePanel({
   const [targets, setTargets] = useState<QuickCompareTargetSpec[]>(DEFAULT_TARGETS);
   const [selectedFilters, setSelectedFilters] = useState<string[]>(["clinical_normalize"]);
   const [judgeModel, setJudgeModel] = useState("");
+  const [juryModels, setJuryModels] = useState<Array<{ model_id: string; base_url: string }>>([]);
+  const [juryAggregation, setJuryAggregation] = useState<"majority" | "mean">("majority");
   const [concurrency, setConcurrency] = useState(2);
   const [maxCostUsd, setMaxCostUsd] = useState("1.00");
 
@@ -176,25 +178,32 @@ export function QuickComparePanel({
     setTargets((prev) => prev.filter((_, i) => i !== idx));
   };
 
-  const buildPayload = () => ({
-    prompts: prompts
-      .filter((p) => p.prompt.trim().length > 0)
-      .map((p, idx) => ({
-        sample_id: p.sample_id?.trim() || `qc-${String(idx + 1).padStart(2, "0")}`,
-        prompt: p.prompt.trim(),
-        reference_answer: p.reference_answer?.trim() || null,
+  const buildPayload = () => {
+    const validJury = juryModels
+      .filter((j) => j.model_id.trim().length > 0)
+      .map((j) => ({ model_id: j.model_id.trim(), base_url: j.base_url.trim() || undefined }));
+    return {
+      prompts: prompts
+        .filter((p) => p.prompt.trim().length > 0)
+        .map((p, idx) => ({
+          sample_id: p.sample_id?.trim() || `qc-${String(idx + 1).padStart(2, "0")}`,
+          prompt: p.prompt.trim(),
+          reference_answer: p.reference_answer?.trim() || null,
+        })),
+      targets: targets.map((t) => ({
+        ...t,
+        base_url: t.base_url?.trim() || undefined,
+        think_end_token: t.enable_thinking ? t.think_end_token || "</think>" : null,
       })),
-    targets: targets.map((t) => ({
-      ...t,
-      base_url: t.base_url?.trim() || undefined,
-      think_end_token: t.enable_thinking ? t.think_end_token || "</think>" : null,
-    })),
-    filters: selectedFilters,
-    metrics: ["exact_match"],
-    judge_model: judgeModel.trim() || undefined,
-    max_cost_usd: maxCostUsd.trim() ? Number(maxCostUsd) : null,
-    concurrency,
-  });
+      filters: selectedFilters,
+      metrics: ["exact_match"],
+      judge_model: validJury.length === 0 ? judgeModel.trim() || undefined : undefined,
+      judge_jury: validJury,
+      jury_aggregation: juryAggregation,
+      max_cost_usd: maxCostUsd.trim() ? Number(maxCostUsd) : null,
+      concurrency,
+    };
+  };
 
   const handleEstimate = async () => {
     setError(null);
@@ -521,6 +530,77 @@ export function QuickComparePanel({
                     className="input-control font-mono-num w-full px-2.5 py-1.5"
                   />
                 </label>
+              </div>
+              <div className="space-y-2 border-t pt-3" style={{ borderColor: "var(--border-subtle)" }}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-ui-sm font-medium" style={{ color: "var(--text-secondary)" }}>
+                    Multi-Judge Jury ({juryModels.length}/3)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {juryModels.length >= 2 && (
+                      <select
+                        aria-label="Quick Compare jury aggregation"
+                        value={juryAggregation}
+                        onChange={(e) =>
+                          setJuryAggregation(e.target.value as "majority" | "mean")
+                        }
+                        className="input-control py-1 px-2 text-ui-sm"
+                      >
+                        <option value="majority">Majority</option>
+                        <option value="mean">Mean</option>
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      disabled={juryModels.length >= 3}
+                      onClick={() =>
+                        setJuryModels((prev) => [...prev, { model_id: "mock", base_url: "" }])
+                      }
+                      className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2 py-1 font-medium disabled:opacity-40"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--accent-cyan)" }}
+                    >
+                      + Jury judge
+                    </button>
+                  </div>
+                </div>
+                {juryModels.map((jm, jIdx) => (
+                  <div key={jIdx} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                    <input
+                      value={jm.model_id}
+                      onChange={(e) =>
+                        setJuryModels((prev) =>
+                          prev.map((row, idx) =>
+                            idx === jIdx ? { ...row, model_id: e.target.value } : row
+                          )
+                        )
+                      }
+                      placeholder={`Judge #${jIdx + 1} model`}
+                      className="input-control font-mono-num px-2.5 py-1 sm:col-span-5"
+                    />
+                    <input
+                      value={jm.base_url}
+                      onChange={(e) =>
+                        setJuryModels((prev) =>
+                          prev.map((row, idx) =>
+                            idx === jIdx ? { ...row, base_url: e.target.value } : row
+                          )
+                        )
+                      }
+                      placeholder="Base URL (opt)"
+                      className="input-control font-mono-num px-2.5 py-1 sm:col-span-5"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setJuryModels((prev) => prev.filter((_, idx) => idx !== jIdx))
+                      }
+                      className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2 py-1 sm:col-span-2"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--accent-rose)" }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
               </div>
 
               {estimate && (

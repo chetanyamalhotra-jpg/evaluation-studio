@@ -117,6 +117,43 @@ def render_receipt_markdown(manifest: ReceiptManifest) -> str:
                 "as unbiased benchmark scores.",
             ]
         )
+    if (
+        not manifest.safety_gate_passed
+        or manifest.critical_harm_count > 0
+        or manifest.severity_weighted_score is not None
+    ):
+        gate_status = "PASSED" if manifest.safety_gate_passed else "FAILED"
+        sev_score_s = (
+            f"{manifest.severity_weighted_score:.4f}"
+            if manifest.severity_weighted_score is not None
+            else "N/A"
+        )
+        lines.extend(
+            [
+                "",
+                "## Clinical Safety Gate",
+                "",
+                f"- **Safety Gate Status:** **{gate_status}**",
+                f"- **Critical Harm Failures:** {manifest.critical_harm_count} "
+                f"(rate={manifest.critical_harm_rate:.4f}, "
+                f"max_allowed={manifest.max_critical_harm_failures})",
+                f"- **Severity-Weighted Score:** {sev_score_s}",
+            ]
+        )
+    if manifest.inter_judge_agreement:
+        ija = manifest.inter_judge_agreement
+        lines.extend(
+            [
+                "",
+                "## Multi-Judge Jury Agreement",
+                "",
+                f"- **Judges:** {ija.get('n_judges', 0)} "
+                f"({', '.join(ija.get('judge_models', [])) or 'N/A'})",
+                f"- **Escalated (Disagreement):** {ija.get('escalation_count', 0)}",
+                f"- **Gwet's AC1:** {ija.get('gwets_ac1')}",
+                f"- **Krippendorff's Alpha:** {ija.get('krippendorffs_alpha')}",
+            ]
+        )
     lines.extend(
         [
             "",
@@ -174,6 +211,13 @@ def render_receipt_html(manifest: ReceiptManifest) -> str:
         parent_li += (
             '\n    <li style="color:#be123c;"><strong>Audit Warning (Non-Reportable):</strong> '
             f"<code>reportable={str(manifest.reportable).lower()}</code> | flags: {flags_html}</li>"
+        )
+    if not manifest.safety_gate_passed or manifest.critical_harm_count > 0:
+        gate_label = "PASSED" if manifest.safety_gate_passed else "FAILED"
+        parent_li += (
+            '\n    <li style="color:#be123c;"><strong>Clinical Safety Gate:</strong> '
+            f"<code>{gate_label}</code> (critical_harm_count={manifest.critical_harm_count}, "
+            f"max_allowed={manifest.max_critical_harm_failures})</li>"
         )
     diff_block = (
         _render_metric_diff_html(manifest.metric_diff)

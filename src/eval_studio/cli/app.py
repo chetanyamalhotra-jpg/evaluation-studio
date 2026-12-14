@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 from rich.console import Console
@@ -18,6 +18,7 @@ from eval_studio.core.execution import FailedMode, load_resume_samples
 from eval_studio.core.registry import ENTRY_POINT_GROUPS, PluginLoadError, get_registry
 from eval_studio.core.runner import (
     build_judge_from_args,
+    build_judge_jury_from_args,
     estimate_run_cost,
     rescore_receipt,
     run_evaluation,
@@ -206,6 +207,17 @@ def cmd_run(
     do_sample: Annotated[
         bool, typer.Option("--do-sample", help="Stochastic decoding (bypasses cache).")
     ] = False,
+    judge_models: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--judge-models",
+            help="2-3 independent judge model IDs (repeatable or comma-separated) for a jury.",
+        ),
+    ] = None,
+    jury_aggregation: Annotated[
+        str,
+        typer.Option("--jury-aggregation", help="Multi-judge consensus: majority or mean."),
+    ] = "majority",
 ) -> None:
     """Execute an evaluation run and emit a Portable Eval Receipt."""
     try:
@@ -471,11 +483,23 @@ def cmd_run(
         if resolved_task is None:
             raise ValueError("No task path specified in --task or --config.")
 
+        if jury_aggregation not in {"majority", "mean"}:
+            raise ValueError(
+                f"--jury-aggregation must be 'majority' or 'mean', got '{jury_aggregation}'."
+            )
+        eff_jury_agg: Literal["majority", "mean"] = (
+            "mean" if jury_aggregation == "mean" else "majority"
+        )
+        parsed_jury_models: list[str] = []
+        for raw_jm in judge_models or []:
+            parsed_jury_models.extend(part.strip() for part in raw_jm.split(",") if part.strip())
+
         if dry_run or estimate_cost:
             est = estimate_run_cost(
                 resolved_task,
                 limit=cfg.limit,
                 trust_remote_code=cfg.trust_remote_code,
+                judge_count=max(1, len(parsed_jury_models)),
             )
             console.print(
                 f"Pre-flight Cost Estimate (samples={est.n_samples}, repeats={est.repeats}):\n"
@@ -487,15 +511,26 @@ def cmd_run(
             if dry_run:
                 return
 
-        judge = (
-            build_judge_from_args(
+        if len(parsed_jury_models) >= 2:
+            judge: Any = build_judge_jury_from_args(
+                parsed_jury_models,
+                judge_base_urls=[eff_judge_base_url] * len(parsed_jury_models),
+                aggregation=eff_jury_agg,
+            )
+        elif len(parsed_jury_models) == 1:
+            judge = build_judge_from_args(
+                parsed_jury_models[0],
+                judge_base_url=eff_judge_base_url,
+                fallback_judge_model=eff_fallback_judge_model,
+            )
+        elif eff_judge_model:
+            judge = build_judge_from_args(
                 eff_judge_model,
                 judge_base_url=eff_judge_base_url,
                 fallback_judge_model=eff_fallback_judge_model,
             )
-            if eff_judge_model
-            else None
-        )
+        else:
+            judge = None
         manifest = run_evaluation(
             resolved_task,
             config=cfg,
@@ -715,18 +750,51 @@ def cmd_score(
         list[str] | None,
         typer.Option("--filter", help="Post-processing filter preset(s) to apply."),
     ] = None,
+    judge_models: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--judge-models",
+            help="2-3 independent judge model IDs (repeatable or comma-separated) for a jury.",
+        ),
+    ] = None,
+    jury_aggregation: Annotated[
+        str,
+        typer.Option("--jury-aggregation", help="Multi-judge consensus: majority or mean."),
+    ] = "majority",
 ) -> None:
     """Re-score saved raw responses offline without calling any model backend."""
     try:
-        judge = (
-            build_judge_from_args(
+        if jury_aggregation not in {"majority", "mean"}:
+            raise ValueError(
+                f"--jury-aggregation must be 'majority' or 'mean', got '{jury_aggregation}'."
+            )
+        eff_jury_agg: Literal["majority", "mean"] = (
+            "mean" if jury_aggregation == "mean" else "majority"
+        )
+        parsed_jury_models: list[str] = []
+        for raw_jm in judge_models or []:
+            parsed_jury_models.extend(part.strip() for part in raw_jm.split(",") if part.strip())
+
+        if len(parsed_jury_models) >= 2:
+            judge: Any = build_judge_jury_from_args(
+                parsed_jury_models,
+                judge_base_urls=[judge_base_url] * len(parsed_jury_models),
+                aggregation=eff_jury_agg,
+            )
+        elif len(parsed_jury_models) == 1:
+            judge = build_judge_from_args(
+                parsed_jury_models[0],
+                judge_base_url=judge_base_url,
+                fallback_judge_model=fallback_judge_model,
+            )
+        elif judge_model:
+            judge = build_judge_from_args(
                 judge_model,
                 judge_base_url=judge_base_url,
                 fallback_judge_model=fallback_judge_model,
             )
-            if judge_model
-            else None
-        )
+        else:
+            judge = None
         manifest = rescore_receipt(
             receipt,
             output_dir=output,

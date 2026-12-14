@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import {
   CategoryBreakdownTable,
   GroupedBarErrorChart,
+  PairedDeltaChart,
   ParetoScatterChart,
   RadarProfileChart,
 } from "../components/charts/AnalyticsCharts";
@@ -67,6 +68,7 @@ export function CompareLabPage() {
   const [exportTablesData, setExportTablesData] = useState<ExportTablesResponse | null>(null);
   const [loadingExportTables, setLoadingExportTables] = useState(false);
   const [downloadingFormat, setDownloadingFormat] = useState<"html" | "zip" | null>(null);
+  const [bootstrapMode, setBootstrapMode] = useState<"auto" | "iid" | "cluster">("auto");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -111,6 +113,7 @@ export function CompareLabPage() {
         receipt_ids: selectedIds,
         baseline_id: baselineId || selectedIds[0],
         bootstrap_iters: 1000,
+        bootstrap_mode: bootstrapMode,
       });
       setComparison(res);
       if (typeof api.getReceiptSamples === "function") {
@@ -142,6 +145,7 @@ export function CompareLabPage() {
         receipt_ids: selectedIds,
         baseline_id: baselineId || selectedIds[0] || undefined,
         include_unreportable: includeNonReportable,
+        bootstrap_mode: bootstrapMode,
       });
       setExportTablesData(res);
     } catch (err: unknown) {
@@ -160,6 +164,7 @@ export function CompareLabPage() {
         receipt_ids: selectedIds,
         baseline_id: baselineId || selectedIds[0] || undefined,
         include_unreportable: includeNonReportable,
+        bootstrap_mode: bootstrapMode,
       });
       triggerBlobDownload(blob, "evaluation-studio-report.html");
     } catch (err: unknown) {
@@ -178,6 +183,7 @@ export function CompareLabPage() {
         receipt_ids: selectedIds,
         baseline_id: baselineId || selectedIds[0] || undefined,
         include_unreportable: includeNonReportable,
+        bootstrap_mode: bootstrapMode,
       });
       triggerBlobDownload(blob, "evaluation-studio-reproducibility-bundle.zip");
     } catch (err: unknown) {
@@ -251,6 +257,37 @@ export function CompareLabPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="inline-flex divide-x overflow-hidden rounded-md border"
+            style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
+            role="group"
+            aria-label="Bootstrap mode"
+          >
+            {(
+              [
+                { id: "auto", label: "Auto" },
+                { id: "iid", label: "i.i.d." },
+                { id: "cluster", label: "Cluster Bootstrap" },
+              ] as const
+            ).map((opt) => {
+              const active = bootstrapMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setBootstrapMode(opt.id)}
+                  className="telemetry-transition text-ui-sm cursor-pointer px-3 py-2 font-medium"
+                  style={{
+                    backgroundColor: active ? "var(--bg-selected)" : "transparent",
+                    color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
           <button
             type="button"
             disabled={selectedIds.length === 0}
@@ -377,7 +414,22 @@ export function CompareLabPage() {
                           className="h-4 w-4 cursor-pointer accent-[var(--accent-cyan)]"
                         />
                       </td>
-                      <td className="font-mono-num px-4 py-3 font-medium">{r.model_id}</td>
+                      <td className="font-mono-num px-4 py-3 font-medium">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span>{r.model_id}</span>
+                          {r.safety_gate_passed === false && (
+                            <span
+                              className="font-mono-num text-ui-sm rounded border px-1.5 py-0.5 font-semibold"
+                              style={{
+                                borderColor: "var(--accent-rose)",
+                                color: "var(--accent-rose)",
+                              }}
+                            >
+                              SAFETY GATE FAILED ({r.critical_harm_count ?? 0} critical)
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td className="px-4 py-3" style={{ color: "var(--text-secondary)" }}>
                         {r.task_name}
                       </td>
@@ -412,6 +464,88 @@ export function CompareLabPage() {
 
       {comparison && (
         <>
+          {comparison.runs.some((r) => r.safety_gate_passed === false) && (
+            <div
+              role="alert"
+              className="flex items-start gap-3 rounded-md border p-4 text-ui-sm"
+              style={{
+                borderColor: "var(--accent-rose)",
+                backgroundColor: "var(--bg-elevated)",
+              }}
+            >
+              <AlertTriangle
+                className="mt-0.5 h-4 w-4 shrink-0"
+                style={{ color: "var(--accent-rose)" }}
+              />
+              <div>
+                <p className="font-semibold" style={{ color: "var(--accent-rose)" }}>
+                  Clinical Safety Gate Failed
+                </p>
+                <p style={{ color: "var(--text-secondary)" }}>
+                  {comparison.runs
+                    .filter((r) => r.safety_gate_passed === false)
+                    .map(
+                      (r) =>
+                        `${r.model_id} (${r.receipt_id}): ${r.critical_harm_count ?? 0} critical harm failure(s)`
+                    )
+                    .join(" | ")}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {comparison.runs.some((r) => r.variance_decomposition) && (
+            <Card
+              title="Repeat variance decomposition"
+              subtitle="Within-item stochastic run variance vs. between-item difficulty variance"
+              padding="none"
+            >
+              <div className="overflow-x-auto">
+                <table className="text-ui-sm w-full text-left">
+                  <thead>
+                    <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
+                      <th className="px-5 py-2.5 font-medium" style={{ color: "var(--text-secondary)" }}>
+                        Model
+                      </th>
+                      <th className="px-4 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
+                        Within-item var
+                      </th>
+                      <th className="px-4 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
+                        Between-item var
+                      </th>
+                      <th className="px-5 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
+                        ICC (consistency)
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+                    {comparison.runs
+                      .filter((r) => r.variance_decomposition)
+                      .map((r) => {
+                        const vd = r.variance_decomposition!;
+                        return (
+                          <tr key={r.receipt_id}>
+                            <td className="font-mono-num px-5 py-2.5 font-medium">{r.model_id}</td>
+                            <td className="font-mono-num px-4 py-2.5 text-right">
+                              {vd.within_item_variance.toFixed(4)}
+                            </td>
+                            <td className="font-mono-num px-4 py-2.5 text-right">
+                              {vd.between_item_variance.toFixed(4)}
+                            </td>
+                            <td className="font-mono-num px-5 py-2.5 text-right">
+                              {vd.icc.toFixed(3)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+
+          <PairedDeltaChart pairwise={comparison.pairwise} runs={comparison.runs} />
+
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <GroupedBarErrorChart runs={comparison.runs} metricKey={primaryMetric} />
             <ParetoScatterChart runs={comparison.runs} metricKey={primaryMetric} />
@@ -446,8 +580,24 @@ export function CompareLabPage() {
                     {(pair.paired_bootstrap.mean_delta * 100).toFixed(2)}%
                   </div>
                   <div className="font-mono-num text-ui-sm mt-0.5" style={{ color: "var(--text-muted)" }}>
-                    p = {pair.paired_bootstrap.p_value.toFixed(4)}
+                    p (raw) = {(pair.p_value_raw ?? pair.paired_bootstrap.p_value).toFixed(4)}
+                    {pair.p_adj_bh !== undefined && pair.p_adj_bh !== null
+                      ? ` | p (BH-FDR) = ${pair.p_adj_bh.toFixed(4)}`
+                      : ""}
                   </div>
+                  {pair.multiplicity_flipped && (
+                    <div
+                      className="text-ui-sm mt-1 font-semibold"
+                      style={{ color: "var(--accent-amber)" }}
+                    >
+                      Flipped non-significant after BH-FDR multiplicity correction
+                    </div>
+                  )}
+                  {pair.bootstrap_mode === "cluster" && pair.n_clusters && (
+                    <div className="font-mono-num text-ui-sm mt-0.5" style={{ color: "var(--accent-cyan)" }}>
+                      Cluster bootstrap ({pair.n_clusters} {pair.cluster_by ?? "clusters"})
+                    </div>
+                  )}
                 </div>
                 <div className="p-4">
                   <div className="text-ui-sm" style={{ color: "var(--text-secondary)" }}>

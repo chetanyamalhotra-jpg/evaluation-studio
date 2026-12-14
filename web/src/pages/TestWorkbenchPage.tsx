@@ -296,27 +296,45 @@ export function TestWorkbenchPage() {
           </div>
 
           <div
-            className="text-ui-sm flex flex-wrap items-center gap-2 border-b px-4 py-2.5"
+            className="text-ui-sm flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
             style={{ borderColor: "var(--border-subtle)" }}
           >
-            <span style={{ color: "var(--text-secondary)" }}>Add filter preset:</span>
-            {(availableFilters.length > 0 ? availableFilters : ["clinical_normalize"]).map((fname) => (
-              <button
-                key={fname}
-                type="button"
-                onClick={() => insertFilterPreset(fname)}
-                className="telemetry-transition font-mono-num text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 hover:bg-[var(--bg-elevated)]"
-                style={{
-                  borderColor: "var(--border-subtle)",
-                  color:
-                    fname === "clinical_normalize"
-                      ? "var(--accent-cyan)"
-                      : "var(--text-primary)",
-                }}
-              >
-                + {fname}
-              </button>
-            ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <span style={{ color: "var(--text-secondary)" }}>Add filter preset:</span>
+              {(availableFilters.length > 0 ? availableFilters : ["clinical_normalize"]).map(
+                (fname) => (
+                  <button
+                    key={fname}
+                    type="button"
+                    onClick={() => insertFilterPreset(fname)}
+                    className="telemetry-transition font-mono-num text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 hover:bg-[var(--bg-elevated)]"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      color:
+                        fname === "clinical_normalize"
+                          ? "var(--accent-cyan)"
+                          : "var(--text-primary)",
+                    }}
+                  >
+                    + {fname}
+                  </button>
+                )
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (!yamlText.includes("max_critical_harm_failures:")) {
+                  setYamlText((prev) =>
+                    `${prev.trimEnd()}\nseverity: critical\nmax_critical_harm_failures: 0\n`
+                  );
+                }
+              }}
+              className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 font-medium hover:bg-[var(--bg-elevated)]"
+              style={{ borderColor: "var(--accent-rose)", color: "var(--accent-rose)" }}
+            >
+              + Critical-Harm Gate (max=0)
+            </button>
           </div>
 
           <textarea
@@ -421,7 +439,7 @@ export function TestWorkbenchPage() {
 
       <Card
         title="LLM judge alignment calibration"
-        subtitle="Audit judge versus human labels; flags UNALIGNED when Cohen's kappa falls below 0.40"
+        subtitle="Cohen's kappa, Gwet's AC1, Krippendorff's alpha, TPR/TNR, and Rogan-Gladen bias-corrected accuracy"
         padding="none"
         actions={
           <button
@@ -430,7 +448,7 @@ export function TestWorkbenchPage() {
             className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3.5 py-1.5 font-semibold hover:opacity-90"
             style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
           >
-            <Scale className="h-4 w-4" /> Compute Cohen&apos;s kappa
+            <Scale className="h-4 w-4" /> Compute calibration
           </button>
         }
       >
@@ -439,7 +457,7 @@ export function TestWorkbenchPage() {
           style={{ borderColor: "var(--border-subtle)" }}
         >
           <textarea
-            rows={7}
+            rows={9}
             value={calJsonl}
             onChange={(e) => setCalJsonl(e.target.value)}
             spellCheck={false}
@@ -449,30 +467,74 @@ export function TestWorkbenchPage() {
           <div>
             {calResult ? (
               <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                <div className="text-ui-sm flex items-center justify-between px-5 py-3.5">
+                <div className="text-ui-sm flex items-center justify-between px-5 py-3">
                   <span style={{ color: "var(--text-secondary)" }}>Alignment status</span>
                   <StatusBadge status={calResult.status} />
                 </div>
-                <div className="text-ui-sm flex justify-between px-5 py-3.5">
+                <div className="text-ui-sm flex justify-between px-5 py-3">
                   <span style={{ color: "var(--text-secondary)" }}>Cohen&apos;s kappa</span>
                   <span className="font-mono-num font-semibold">
                     {calResult.cohens_kappa.toFixed(4)}
                   </span>
                 </div>
-                <div className="text-ui-sm flex justify-between px-5 py-3.5">
-                  <span style={{ color: "var(--text-secondary)" }}>Raw agreement</span>
+                <div className="text-ui-sm flex justify-between px-5 py-3">
+                  <span style={{ color: "var(--text-secondary)" }}>Gwet&apos;s AC1</span>
+                  <span className="font-mono-num font-semibold" style={{ color: "var(--accent-cyan)" }}>
+                    {calResult.gwets_ac1 !== undefined ? calResult.gwets_ac1.toFixed(4) : "--"}
+                  </span>
+                </div>
+                <div className="text-ui-sm flex justify-between px-5 py-3">
+                  <span style={{ color: "var(--text-secondary)" }}>Krippendorff&apos;s alpha</span>
+                  <span className="font-mono-num">
+                    {calResult.krippendorffs_alpha !== undefined && calResult.krippendorffs_alpha !== null
+                      ? calResult.krippendorffs_alpha.toFixed(4)
+                      : "--"}
+                  </span>
+                </div>
+                <div className="text-ui-sm flex justify-between px-5 py-3">
+                  <span style={{ color: "var(--text-secondary)" }}>Sensitivity (TPR) / Specificity (TNR)</span>
+                  <span className="font-mono-num">
+                    {calResult.sensitivity !== undefined && calResult.sensitivity !== null
+                      ? `${(calResult.sensitivity * 100).toFixed(1)}%`
+                      : "--"}{" "}
+                    /{" "}
+                    {calResult.specificity !== undefined && calResult.specificity !== null
+                      ? `${(calResult.specificity * 100).toFixed(1)}%`
+                      : "--"}
+                  </span>
+                </div>
+                <div className="text-ui-sm flex justify-between px-5 py-3">
+                  <span style={{ color: "var(--text-secondary)" }}>Bias-corrected accuracy (Rogan-Gladen)</span>
+                  <span className="font-mono-num font-semibold" style={{ color: "var(--accent-emerald)" }}>
+                    {calResult.rogan_gladen_accuracy !== undefined &&
+                    calResult.rogan_gladen_accuracy !== null
+                      ? `${(calResult.rogan_gladen_accuracy * 100).toFixed(1)}%`
+                      : "N/A"}
+                    {calResult.rogan_gladen_ci
+                      ? ` [${(calResult.rogan_gladen_ci[0] * 100).toFixed(1)}%, ${(calResult.rogan_gladen_ci[1] * 100).toFixed(1)}%]`
+                      : ""}
+                  </span>
+                </div>
+                <div className="text-ui-sm flex justify-between px-5 py-3">
+                  <span style={{ color: "var(--text-secondary)" }}>Raw agreement (n={calResult.n_samples})</span>
                   <span className="font-mono-num">
                     {(calResult.raw_agreement * 100).toFixed(1)}%
                   </span>
                 </div>
-                <div className="text-ui-sm flex justify-between px-5 py-3.5">
-                  <span style={{ color: "var(--text-secondary)" }}>Pairs evaluated</span>
-                  <span className="font-mono-num">{calResult.n_samples}</span>
-                </div>
+                {calResult.warnings && calResult.warnings.length > 0 && (
+                  <div
+                    className="space-y-1 px-5 py-3 text-ui-sm"
+                    style={{ color: "var(--accent-amber)" }}
+                  >
+                    {calResult.warnings.map((w) => (
+                      <p key={w}>{w}</p>
+                    ))}
+                  </div>
+                )}
               </div>
             ) : (
               <div className="text-ui-sm p-5" style={{ color: "var(--text-secondary)" }}>
-                Edit judge versus human JSONL pairs on the left and select Compute Cohen&apos;s kappa.
+                Edit judge versus human JSONL pairs on the left and select Compute calibration.
               </div>
             )}
           </div>

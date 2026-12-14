@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from eval_studio import __version__
 from eval_studio.cache.fingerprint import compute_request_fingerprint, resolve_cache_dir
@@ -65,7 +65,19 @@ from eval_studio.scoring.filters import (
     ThinkStripFilter,
     select_olmes_best_format,
 )
-from eval_studio.scoring.judge import JudgeRubric, LLMJudge
+from eval_studio.scoring.harm import (
+    HarmSeverity,
+    aggregate_harm_gate,
+    evaluate_sample_harm,
+)
+from eval_studio.scoring.judge import (
+    JudgeRubric,
+    JudgeVerdict,
+    JuryVerdict,
+    LLMJudge,
+    MultiJudgeJury,
+    compute_inter_judge_agreement,
+)
 from eval_studio.scoring.metrics import (
     acc,
     acc_bytes,
@@ -85,6 +97,10 @@ from eval_studio.scoring.metrics import (
 from eval_studio.stats.aggregation import SubtaskStats, aggregate_group
 from eval_studio.stats.bootstrap import bootstrap_stderr
 from eval_studio.stats.fewshot import SampledFewShot, assign_fewshot_sets
+from eval_studio.stats.inference import (
+    compute_repeat_variance_from_samples,
+    detect_cluster_ids,
+)
 from eval_studio.tasks.loader import load_samples, load_task_spec
 from eval_studio.tasks.templates import render_sandboxed_template
 from eval_studio.tasks.validator import validate_task_spec
@@ -118,30 +134,60 @@ def build_judge_from_args(
     rubric_criteria: str = (
         "Score 1.0 if the response accurately matches the clinical reference answer, else 0.0."
     ),
+    cost_guard: CostGuard | None = None,
+    token_pricing: dict[str, float] | None = None,
+    severity: HarmSeverity = "none",
+    harm_weight: float | None = None,
+    check_critical_harm: bool = False,
 ) -> LLMJudge:
     """Construct a decoupled LLMJudge with optional fallback_judge gateway."""
-    rubric = JudgeRubric(name=rubric_name, criteria=rubric_criteria)
+    rubric = JudgeRubric(
+        name=rubric_name,
+        criteria=rubric_criteria,
+        severity=severity,
+        harm_weight=harm_weight,
+        check_critical_harm=check_critical_harm,
+    )
     primary_gw: InferenceGateway
     if judge_model == "mock":
-        primary_gw = MockGateway(model_id="mock-judge", judge_mode="json_score")
+        primary_gw = MockGateway(
+            model_id="mock-judge",
+            judge_mode="json_score",
+            cost_guard=cost_guard,
+            token_pricing=token_pricing,
+        )
     elif judge_model == "mock-refusal":
-        primary_gw = MockGateway(model_id="mock-judge-refusal", judge_mode="refusal")
+        primary_gw = MockGateway(
+            model_id="mock-judge-refusal",
+            judge_mode="refusal",
+            cost_guard=cost_guard,
+            token_pricing=token_pricing,
+        )
     else:
         primary_gw = HttpBYOKGateway(
             model_id=judge_model,
             base_url=judge_base_url,
             role=SecretRole.JUDGE,
+            cost_guard=cost_guard,
+            token_pricing=token_pricing,
         )
 
     fallback_gw: InferenceGateway | None = None
     if fallback_judge_model:
         if fallback_judge_model == "mock":
-            fallback_gw = MockGateway(model_id="mock-fallback-judge", judge_mode="json_score")
+            fallback_gw = MockGateway(
+                model_id="mock-fallback-judge",
+                judge_mode="json_score",
+                cost_guard=cost_guard,
+                token_pricing=token_pricing,
+            )
         else:
             fallback_gw = HttpBYOKGateway(
                 model_id=fallback_judge_model,
                 base_url=fallback_judge_base_url or judge_base_url,
                 role=SecretRole.FALLBACK_JUDGE,
+                cost_guard=cost_guard,
+                token_pricing=token_pricing,
             )
 
     return LLMJudge(
@@ -150,6 +196,61 @@ def build_judge_from_args(
         gateway=primary_gw,
         fallback_judge=fallback_gw,
     )
+
+
+def build_judge_jury_from_args(
+    judge_models: Sequence[str],
+    *,
+    judge_base_urls: Sequence[str | None] | None = None,
+    aggregation: Literal["majority", "mean"] = "majority",
+    rubric_name: str = "clinical_judge",
+    rubric_criteria: str = (
+        "Score 1.0 if the response accurately matches the clinical reference answer, else 0.0."
+    ),
+    cost_guard: CostGuard | None = None,
+    token_pricing: dict[str, float] | None = None,
+    severity: HarmSeverity = "none",
+    harm_weight: float | None = None,
+    check_critical_harm: bool = False,
+) -> LLMJudge | MultiJudgeJury:
+    """Build a single LLMJudge or 2-3 member MultiJudgeJury from model specs."""
+    cleaned = [m.strip() for m in judge_models if m and m.strip()]
+    if not cleaned:
+        raise ValueError("At least one judge model is required.")
+    if len(cleaned) == 1:
+        burl = judge_base_urls[0] if judge_base_urls else None
+        return build_judge_from_args(
+            cleaned[0],
+            judge_base_url=burl,
+            rubric_name=rubric_name,
+            rubric_criteria=rubric_criteria,
+            cost_guard=cost_guard,
+            token_pricing=token_pricing,
+            severity=severity,
+            harm_weight=harm_weight,
+            check_critical_harm=check_critical_harm,
+        )
+    members: list[LLMJudge] = []
+    for idx, model_name in enumerate(cleaned):
+        burl = (
+            judge_base_urls[idx]
+            if (judge_base_urls is not None and idx < len(judge_base_urls))
+            else None
+        )
+        members.append(
+            build_judge_from_args(
+                model_name,
+                judge_base_url=burl,
+                rubric_name=rubric_name,
+                rubric_criteria=rubric_criteria,
+                cost_guard=cost_guard,
+                token_pricing=token_pricing,
+                severity=severity,
+                harm_weight=harm_weight,
+                check_critical_harm=check_critical_harm,
+            )
+        )
+    return MultiJudgeJury(members, aggregation=aggregation)
 
 
 def _instantiate_gateway(
@@ -474,7 +575,7 @@ def _score_sample(
     think_end_token: str | None = None,
     continuations: Sequence[str] | None = None,
     uncond_lls: Sequence[float] | None = None,
-    judge: LLMJudge | None = None,
+    judge: LLMJudge | MultiJudgeJury | None = None,
 ) -> ScoredSample:
     ignore_case = bool(spec.metadata.get("ignore_case", True))
     eff_choices = list(continuations) if continuations is not None else list(sample.choices)
@@ -497,6 +598,7 @@ def _score_sample(
 
     filtered_responses: dict[str, list[str]] = {}
     metrics_by_pipeline: dict[str, dict[str, float]] = {}
+    judge_verdict_obj: JudgeVerdict | JuryVerdict | None = None
 
     if spec.output_type == OutputType.MULTIPLE_CHOICE and eff_choices:
         lls = [r.loglikelihood if r.loglikelihood is not None else -1e9 for r in raw_responses]
@@ -546,12 +648,12 @@ def _score_sample(
                         filtered[0], effective_gold, ignore_case=ignore_case
                     )
             if judge is not None:
-                verdict = judge.grade(
+                judge_verdict_obj = judge.grade(
                     prompt=sample.input_text,
                     response=filtered[0],
                     reference=str(sample.target),
                 )
-                pipe_scores["llm_judge"] = float(verdict.score)
+                pipe_scores["llm_judge"] = float(judge_verdict_obj.score)
             metrics_by_pipeline[ens.name] = pipe_scores
     else:
         raw_texts = [r.text or "" for r in raw_responses]
@@ -662,14 +764,101 @@ def _score_sample(
                 )
 
             if judge is not None:
-                verdict = judge.grade(
+                judge_verdict_obj = judge.grade(
                     prompt=sample.input_text,
                     response=pred_text,
                     reference=ref_text,
                 )
-                pipe_scores["llm_judge"] = float(verdict.score)
+                pipe_scores["llm_judge"] = float(judge_verdict_obj.score)
 
             metrics_by_pipeline[ens.name] = pipe_scores
+
+    sample_meta: dict[str, Any] = {}
+    for ckey in ("cluster_id", "paper_id", "case_id", "vignette_id"):
+        if ckey in sample.metadata and sample.metadata[ckey] is not None:
+            sample_meta[ckey] = sample.metadata[ckey]
+
+    # Repeat variance metadata when multiple stochastic repeats were sampled
+    if len(raw_responses) > 1 and spec.output_type != OutputType.MULTIPLE_CHOICE:
+        first_ens = ensembles[0] if ensembles else FilterEnsemble("default", [])
+        rep_ref = apply_symmetric_target_steps(first_ens, str(sample.target))
+        rep_scores: list[float] = []
+        primary_m = spec.metrics[0] if spec.metrics else "exact_match"
+        for resp in raw_responses:
+            r_txt = first_ens.apply([resp.text or ""])[0]
+            if primary_m == "clinical_normalized_match":
+                rep_scores.append(clinical_normalized_match(r_txt, str(sample.target)))
+            elif primary_m == "numeric_exact_match":
+                rep_scores.append(numeric_exact_match(r_txt, rep_ref))
+            elif primary_m in ("token_f1", "squad_f1"):
+                rep_scores.append(token_f1(r_txt, rep_ref))
+            elif primary_m == "whole_word_match":
+                rep_scores.append(whole_word_match(r_txt, rep_ref, ignore_case=ignore_case))
+            else:
+                rep_scores.append(exact_match(r_txt, rep_ref, ignore_case=ignore_case))
+        sample_meta["repeat_scores"] = {primary_m: rep_scores}
+
+    # Judge / Multi-Judge Jury metadata & Critical-Harm Severity Gate
+    judge_crit = False
+    judge_sev: HarmSeverity = "none"
+    judge_reason: str | None = None
+    if judge is not None:
+        last_v = judge_verdict_obj
+        if isinstance(last_v, JuryVerdict):
+            sample_meta["judge_verdicts"] = [v.model_dump(mode="json") for v in last_v.verdicts]
+            sample_meta["judge_disagreement"] = last_v.judge_disagreement
+            sample_meta["needs_human_review"] = last_v.needs_human_review
+            sample_meta["judge_cost_usd"] = last_v.total_cost_usd
+            sample_meta["judge_prompt_tokens"] = last_v.total_prompt_tokens
+            sample_meta["judge_completion_tokens"] = last_v.total_completion_tokens
+            judge_crit = last_v.critical_harm
+            judge_sev = last_v.harm_severity
+            judge_reason = last_v.harm_reason
+        elif isinstance(last_v, JudgeVerdict):
+            sample_meta["judge_verdicts"] = [last_v.model_dump(mode="json")]
+            sample_meta["judge_disagreement"] = False
+            sample_meta["needs_human_review"] = False
+            sample_meta["judge_cost_usd"] = last_v.cost_usd
+            sample_meta["judge_prompt_tokens"] = last_v.prompt_tokens
+            sample_meta["judge_completion_tokens"] = last_v.completion_tokens
+            judge_crit = last_v.critical_harm
+            judge_sev = last_v.harm_severity
+            judge_reason = last_v.harm_reason
+
+    first_pipe_scores = next(iter(metrics_by_pipeline.values()), {})
+    prim_score = float(next(iter(first_pipe_scores.values()), 1.0)) if first_pipe_scores else 1.0
+    first_filtered = next(iter(filtered_responses.values()), [])
+    pred_for_harm = (
+        first_filtered[0]
+        if first_filtered
+        else (raw_responses[0].text or "" if raw_responses else "")
+    )
+    raw_task_sev = sample.metadata.get("severity") or spec.severity
+    eff_task_sev: HarmSeverity | None = (
+        str(raw_task_sev).lower()  # type: ignore[assignment]
+        if raw_task_sev is not None
+        else None
+    )
+    raw_task_hw = sample.metadata.get("harm_weight")
+    eff_task_hw = (
+        float(raw_task_hw) if isinstance(raw_task_hw, (int, float)) else spec.harm_weight
+    )
+    harm_res = evaluate_sample_harm(
+        prediction=pred_for_harm,
+        reference=str(sample.target),
+        primary_score=prim_score,
+        task_severity=eff_task_sev,
+        task_harm_weight=eff_task_hw,
+        judge_critical_harm=judge_crit,
+        judge_harm_severity=judge_sev,
+        judge_harm_reason=judge_reason,
+    )
+    if harm_res.critical_harm or harm_res.harm_severity != "none":
+        sample_meta["critical_harm"] = harm_res.critical_harm
+        sample_meta["harm_severity"] = harm_res.harm_severity
+        sample_meta["harm_weight"] = harm_res.harm_weight
+        if harm_res.harm_reason:
+            sample_meta["harm_reason"] = harm_res.harm_reason
 
     return ScoredSample(
         sample_id=sample.sample_id,
@@ -684,6 +873,7 @@ def _score_sample(
         doc_hash=sample.doc_hash,
         prompt_hash=raw_responses[0].metadata.get("prompt_hash") if raw_responses else None,
         target_hash=_sha256_text(str(sample.target)),
+        metadata=sample_meta,
     )
 
 
@@ -751,6 +941,7 @@ def estimate_run_cost(
     *,
     limit: int | None = None,
     trust_remote_code: bool = False,
+    judge_count: int = 1,
 ) -> PreFlightCostEstimate:
     """Compute pre-flight cost estimate for `--dry-run --estimate-cost` without inference."""
     spec = load_task_spec(task_path, trust_remote_code=trust_remote_code)
@@ -765,6 +956,7 @@ def estimate_run_cost(
         if samples
         else 32
     )
+    eff_judges = max(1, judge_count)
     guard = CostGuard()
     return guard.estimate_run(
         n_samples=len(samples),
@@ -773,9 +965,9 @@ def estimate_run_cost(
         repeats=repeats,
         input_usd_per_1m=pricing.get("input_usd_per_1m", 0.0),
         output_usd_per_1m=pricing.get("output_usd_per_1m", 0.0),
-        judge_enabled=bool(spec.metadata.get("judge_enabled", False)),
-        judge_input_usd_per_1m=pricing.get("judge_input_usd_per_1m", 0.0),
-        judge_output_usd_per_1m=pricing.get("judge_output_usd_per_1m", 0.0),
+        judge_enabled=bool(spec.metadata.get("judge_enabled", False)) or judge_count > 1,
+        judge_input_usd_per_1m=pricing.get("judge_input_usd_per_1m", 0.0) * eff_judges,
+        judge_output_usd_per_1m=pricing.get("judge_output_usd_per_1m", 0.0) * eff_judges,
     )
 
 
@@ -815,7 +1007,7 @@ def run_evaluation(
     base_url: str | None = None,
     plugins: list[str] | None = None,
     gateway: InferenceGateway | None = None,
-    judge: LLMJudge | None = None,
+    judge: LLMJudge | MultiJudgeJury | None = None,
     do_sample: bool = False,
     on_progress: ProgressCallback | None = None,
     resume_from: str | Path | None = None,
@@ -881,13 +1073,18 @@ def run_evaluation(
         )
     )
 
-    judge_model = judge.judge_model_id if judge is not None else None
-    judge_base_url = getattr(judge.gateway, "base_url", None) if judge is not None else None
-    fallback_judge_model = (
-        getattr(judge.fallback_judge, "model_id", None)
-        if judge is not None and judge.fallback_judge is not None
-        else None
-    )
+    if isinstance(judge, MultiJudgeJury):
+        judge_model: str | None = ",".join(j.judge_model_id for j in judge.judges)
+        judge_base_url: str | None = getattr(judge.judges[0].gateway, "base_url", None)
+        fallback_judge_model: str | None = None
+    else:
+        judge_model = judge.judge_model_id if judge is not None else None
+        judge_base_url = getattr(judge.gateway, "base_url", None) if judge is not None else None
+        fallback_judge_model = (
+            getattr(judge.fallback_judge, "model_id", None)
+            if judge is not None and judge.fallback_judge is not None
+            else None
+        )
     eff_base_url: str | None = base_url or (
         getattr(gw, "base_url", None) if isinstance(gw, HttpBYOKGateway) else None
     )
@@ -1704,6 +1901,33 @@ def run_evaluation(
     audit_flags = ["selection_biased_metric_rerun"] if is_metric_rerun else []
     reportable = not is_metric_rerun
 
+    prim_metric = next(iter(metrics.keys()), None)
+    harm_summary = aggregate_harm_gate(
+        scored_samples,
+        max_critical_harm_failures=spec.max_critical_harm_failures,
+        primary_metric=prim_metric,
+    )
+    inter_judge = compute_inter_judge_agreement(scored_samples)
+    var_decomp_res = compute_repeat_variance_from_samples(scored_samples, prim_metric)
+    var_decomp = (
+        {
+            "within_item_variance": var_decomp_res.within_item_variance,
+            "between_item_variance": var_decomp_res.between_item_variance,
+            "total_variance": var_decomp_res.total_variance,
+            "icc": var_decomp_res.icc,
+            "n_items": var_decomp_res.n_items,
+            "mean_repeats": var_decomp_res.mean_repeats,
+        }
+        if var_decomp_res is not None
+        else None
+    )
+    cids, c_key = detect_cluster_ids(scored_samples)
+    cluster_meta = (
+        {"cluster_by": c_key, "n_clusters": len(set(cids))}
+        if c_key is not None
+        else None
+    )
+
     manifest = ReceiptManifest(
         harness_version=__version__,
         run_id=run_id,
@@ -1739,6 +1963,18 @@ def run_evaluation(
         parent_run_id=parent_run_id,
         audit_flags=audit_flags,
         reportable=reportable,
+        critical_harm_count=harm_summary.critical_harm_count,
+        critical_harm_rate=harm_summary.critical_harm_rate,
+        severity_weighted_score=(
+            harm_summary.severity_weighted_score
+            if (harm_summary.critical_harm_count > 0 or spec.severity not in (None, "none"))
+            else None
+        ),
+        safety_gate_passed=harm_summary.safety_gate_passed,
+        max_critical_harm_failures=spec.max_critical_harm_failures,
+        inter_judge_agreement=inter_judge,
+        variance_decomposition=var_decomp,
+        cluster_metadata=cluster_meta,
     )
     signed_manifest = _write_receipt_bundle(output_dir, manifest, scored_samples)
     run_state.update_run_status(
@@ -1767,7 +2003,7 @@ def rescore_receipt(
     output_dir: Path | None = None,
     task_path: Path | None = None,
     trust_remote_code: bool = False,
-    judge: LLMJudge | None = None,
+    judge: LLMJudge | MultiJudgeJury | None = None,
     filter_names: Sequence[str] | None = None,
 ) -> ReceiptManifest:
     """Re-score saved raw responses 100% offline without invoking any inference gateway."""
@@ -1846,6 +2082,32 @@ def rescore_receipt(
         bootstrap_iters=boot_iters,
         bootstrap_seed=boot_seed,
     )
+    prim_metric = next(iter(new_metrics.keys()), None)
+    harm_summary = aggregate_harm_gate(
+        rescored,
+        max_critical_harm_failures=spec.max_critical_harm_failures,
+        primary_metric=prim_metric,
+    )
+    inter_judge = compute_inter_judge_agreement(rescored)
+    var_decomp_res = compute_repeat_variance_from_samples(rescored, prim_metric)
+    var_decomp = (
+        {
+            "within_item_variance": var_decomp_res.within_item_variance,
+            "between_item_variance": var_decomp_res.between_item_variance,
+            "total_variance": var_decomp_res.total_variance,
+            "icc": var_decomp_res.icc,
+            "n_items": var_decomp_res.n_items,
+            "mean_repeats": var_decomp_res.mean_repeats,
+        }
+        if var_decomp_res is not None
+        else None
+    )
+    cids, c_key = detect_cluster_ids(rescored)
+    cluster_meta = (
+        {"cluster_by": c_key, "n_clusters": len(set(cids))}
+        if c_key is not None
+        else None
+    )
     diff = compute_metric_coverage_diff(orig_manifest.metrics, new_metrics)
     updated_redacted_cfg: dict[str, Any] = {
         **orig_manifest.redacted_config,
@@ -1862,6 +2124,18 @@ def rescore_receipt(
             "metrics": new_metrics,
             "metric_diff": diff,
             "redacted_config": updated_redacted_cfg,
+            "critical_harm_count": harm_summary.critical_harm_count,
+            "critical_harm_rate": harm_summary.critical_harm_rate,
+            "severity_weighted_score": (
+                harm_summary.severity_weighted_score
+                if (harm_summary.critical_harm_count > 0 or spec.severity not in (None, "none"))
+                else None
+            ),
+            "safety_gate_passed": harm_summary.safety_gate_passed,
+            "max_critical_harm_failures": spec.max_critical_harm_failures,
+            "inter_judge_agreement": inter_judge,
+            "variance_decomposition": var_decomp,
+            "cluster_metadata": cluster_meta,
         }
     )
     target_dir = output_dir if output_dir is not None else receipt_dir
