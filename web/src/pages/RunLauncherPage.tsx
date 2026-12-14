@@ -2,6 +2,7 @@ import { Calculator, Play, Radar, RotateCcw, ShieldAlert, Terminal } from "lucid
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { Card, ErrorBanner, StatusBadge } from "../components/common";
+import { AblationSweepPanel } from "../components/run/AblationSweepPanel";
 import { QuickComparePanel } from "../components/run/QuickComparePanel";
 import { useJobTray } from "../context/JobTrayContext";
 import { useSafeQueryParams } from "../hooks/useSafeNav";
@@ -17,9 +18,12 @@ import { formatDateTime, formatTokens, formatUsd } from "../utils/format";
 export function RunLauncherPage() {
   const { registerRunJob } = useJobTray();
   const { params } = useSafeQueryParams();
-  const [mode, setMode] = useState<"standard" | "quick-compare">(() =>
-    params.get("tab") === "quick-compare" ? "quick-compare" : "standard"
-  );
+  const [mode, setMode] = useState<"standard" | "quick-compare" | "ablation">(() => {
+    const t = params.get("tab");
+    if (t === "quick-compare") return "quick-compare";
+    if (t === "ablation") return "ablation";
+    return "standard";
+  });
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [availableFilters, setAvailableFilters] = useState<string[]>([]);
@@ -280,6 +284,7 @@ export function RunLauncherPage() {
             [
               { id: "standard", label: "Standard benchmark run" },
               { id: "quick-compare", label: "Quick Compare scratchpad" },
+              { id: "ablation", label: "Ablation sweep" },
             ] as const
           ).map((tab) => {
             const active = mode === tab.id;
@@ -305,6 +310,8 @@ export function RunLauncherPage() {
 
       {mode === "quick-compare" ? (
         <QuickComparePanel presets={presets} availableFilters={availableFilters} />
+      ) : mode === "ablation" ? (
+        <AblationSweepPanel tasks={tasks} presets={presets} />
       ) : (
         <>
           {error && <ErrorBanner error={error} />}

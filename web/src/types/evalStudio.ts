@@ -588,6 +588,8 @@ export interface RunStatusResponse {
   receipt_dir?: string | null;
   manifest?: ReceiptManifest | null;
   error?: string | null;
+  receipt_ids?: string[];
+  ablation_group_id?: string | null;
 }
 
 export interface RunHistoryItem {
@@ -820,6 +822,8 @@ export interface RunCompletedEvent {
   total_samples: number;
   manifest_sha256?: string;
   receipt_dir?: string;
+  receipt_ids?: string[];
+  ablation_group_id?: string;
 }
 
 export interface RunErrorEvent {
@@ -1039,6 +1043,7 @@ export interface CompareRunSummary {
   variance_decomposition?: VarianceDecompositionSummary | null;
   n_clusters?: number | null;
   cluster_by?: string | null;
+  clinician_calibration?: ReceiptCalibrationResponse | null;
   metrics: Record<string, CompareMetricEntry>;
 }
 
@@ -1098,10 +1103,79 @@ export interface CategoryBreakdownEntry {
   counts?: Record<string, number>;
 }
 
+export interface ParetoPoint {
+  receipt_id: string;
+  run_id: string;
+  model_id: string;
+  score: number;
+  x_value: number;
+  x_kind: "cost_usd" | "median_latency_ms";
+  pareto_optimal: boolean;
+  dominated_by: string[];
+  reportable: boolean;
+  safety_gate_passed: boolean;
+}
+
+export interface ParetoFrontier {
+  metric: string;
+  cost_frontier: ParetoPoint[];
+  latency_frontier: ParetoPoint[];
+}
+
+export interface SubgroupCell {
+  category: string;
+  n: number;
+  score: number;
+  ci_low: number;
+  ci_high: number;
+  delta_vs_baseline?: number | null;
+  critical_harm_count: number;
+}
+
+export interface SubgroupRow {
+  receipt_id: string;
+  run_id: string;
+  model_id: string;
+  is_baseline: boolean;
+  cells: Record<string, SubgroupCell>;
+}
+
+export interface SubgroupMatrix {
+  metric: string;
+  detected_field?: string | null;
+  categories: string[];
+  baseline_id?: string | null;
+  rows: SubgroupRow[];
+}
+
+export interface DiffHunkLine {
+  kind: "context" | "added" | "removed";
+  text: string;
+}
+
+export interface FieldDiff {
+  field: string;
+  changed: boolean;
+  hash_only_changed: boolean;
+  baseline_hash?: string | null;
+  candidate_hash?: string | null;
+  lines: DiffHunkLine[];
+}
+
+export interface PromptRubricDiff {
+  baseline_id: string;
+  candidate_id: string;
+  has_changes: boolean;
+  fields: FieldDiff[];
+}
+
 export interface CompareResponse {
   runs: CompareRunSummary[];
   pairwise: PairwiseComparison[];
   category_breakdown: CategoryBreakdownEntry[];
+  pareto_frontier?: ParetoFrontier | null;
+  subgroup_matrix?: SubgroupMatrix | null;
+  prompt_rubric_diffs?: PromptRubricDiff[];
 }
 
 export interface DiscoveredLocalModel {
@@ -1298,6 +1372,46 @@ export interface AblationResponse {
   bootstrap_mode: "iid" | "cluster";
   warnings: string[];
   rows: AblationRow[];
+  prompt_rubric_diffs?: PromptRubricDiff[];
+}
+
+export interface AblationSweepRequest {
+  task_path: string;
+  model_backend: string;
+  model_id: string;
+  base_url?: string;
+  thinking_values?: boolean[];
+  reasoning_efforts?: Array<string | null>;
+  filter_presets?: string[];
+  few_shot_values?: number[];
+  limit?: number | null;
+  concurrency?: number;
+  max_cost_usd?: number | null;
+  ablation_group_id?: string | null;
+}
+
+export interface AblationSweepArmPreview {
+  arm_index: number;
+  enable_thinking: boolean;
+  reasoning_effort?: string | null;
+  filter_preset: string;
+  few_shot_k: number;
+}
+
+export interface AblationSweepEstimateResponse {
+  n_arms: number;
+  arms_preview: AblationSweepArmPreview[];
+  per_arm_usd: number;
+  total_usd: number;
+  exceeds_max_cost: boolean;
+  max_cost_usd?: number | null;
+}
+
+export interface AblationSweepLaunchResponse {
+  run_id: string;
+  ablation_group_id: string;
+  n_arms: number;
+  status: RunStatus;
 }
 
 export interface GateRequest {

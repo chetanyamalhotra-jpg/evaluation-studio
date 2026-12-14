@@ -20,12 +20,15 @@ from eval_studio.receipts.manifest import ReceiptManifest
 from eval_studio.receipts.triage import (
     SingleTriageFilter,
     compute_triage_summary,
-    flatten_sample_scores,
     stream_filtered_samples,
 )
 from eval_studio.receipts.verify import verify_receipt
-from eval_studio.scoring.calibrate import compute_calibration_report
-from eval_studio.stats.ablation import AblationArmInput, compute_harness_ablation
+from eval_studio.stats.ablation import (
+    AblationArmInput,
+    PromptRubricDiff,
+    compute_harness_ablation,
+    compute_prompt_rubric_diff,
+)
 from eval_studio.stats.aggregation import mcnemar_test
 from eval_studio.stats.inference import (
     apply_multiplicity_correction,
@@ -35,6 +38,11 @@ from eval_studio.stats.inference import (
     paired_cluster_bootstrap_test,
 )
 from eval_studio.stats.noise_floor import measure_noise_floor
+from eval_studio.stats.subgroups import (
+    SubgroupReceiptInput,
+    compute_pareto_frontier,
+    compute_subgroup_matrix,
+)
 from eval_studio.tasks.loader import load_task_spec
 from eval_studio.tasks.slice_export import export_slice_as_byot_task
 from eval_studio.web.routes_runs import launch_background_run
@@ -50,6 +58,8 @@ from eval_studio.web.schemas import (
     CompareRequest,
     CompareResponse,
     CompareRunSummary,
+    DiffHunkLineSchema,
+    FieldDiffSchema,
     GateCheckSchema,
     GateRequest,
     GateResponse,
@@ -62,6 +72,9 @@ from eval_studio.web.schemas import (
     NoiseFloorResponse,
     PairedBootstrapSummary,
     PairwiseComparison,
+    ParetoFrontierSchema,
+    ParetoPointSchema,
+    PromptRubricDiffSchema,
     ReceiptCalibrationResponse,
     ReceiptDetailResponse,
     ReceiptListItem,
@@ -77,6 +90,9 @@ from eval_studio.web.schemas import (
     SampleTriageResponse,
     SliceExportRequest,
     SliceExportResponse,
+    SubgroupCellSchema,
+    SubgroupMatrixSchema,
+    SubgroupRowSchema,
     TriageSummaryResponse,
     VarianceDecompositionSummary,
     VerifyReceiptResponse,
@@ -318,6 +334,7 @@ def compare_receipts_endpoint(
         loaded.append((rid, rdir, manifest, samples))
 
     runs_out: list[CompareRunSummary] = []
+    triage_store = TriageStore(state.effective_cache_dir())
     # Track category / task breakdown: (group, category) -> {receipt_id: [scores]}
     cat_scores: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(
         lambda: defaultdict(list)
@@ -395,6 +412,13 @@ def compare_receipts_endpoint(
             else None
         )
 
+        reviews_for_run = triage_store.get_clinician_reviews(rdir.name)
+        cal_resp = (
+            _compute_receipt_calibration(rdir.name, samples, reviews_for_run, manifest)
+            if reviews_for_run
+            else None
+        )
+
         runs_out.append(
             CompareRunSummary(
                 receipt_id=rid,
@@ -418,6 +442,7 @@ def compare_receipts_endpoint(
                 variance_decomposition=var_summary,
                 n_clusters=n_clusters_run,
                 cluster_by=ckey_run,
+                clinician_calibration=cal_resp,
                 metrics=metric_entries,
             )
         )
@@ -608,10 +633,116 @@ def compare_receipts_endpoint(
             )
         )
 
+    prim_compare_metric = _primary_metric_name(base_manifest) or "exact_match"
+    sg_inputs = [
+        SubgroupReceiptInput(receipt_id=rid, manifest=manifest, samples=samples)
+        for rid, _, manifest, samples in loaded
+    ]
+    pareto_res = compute_pareto_frontier(sg_inputs, prim_compare_metric)
+    pareto_schema = ParetoFrontierSchema(
+        metric=pareto_res.metric,
+        cost_frontier=[
+            ParetoPointSchema(
+                receipt_id=p.receipt_id,
+                run_id=p.run_id,
+                model_id=p.model_id,
+                score=p.score,
+                x_value=p.x_value,
+                x_kind=p.x_kind,
+                pareto_optimal=p.pareto_optimal,
+                dominated_by=p.dominated_by,
+                reportable=p.reportable,
+                safety_gate_passed=p.safety_gate_passed,
+            )
+            for p in pareto_res.cost_frontier
+        ],
+        latency_frontier=[
+            ParetoPointSchema(
+                receipt_id=p.receipt_id,
+                run_id=p.run_id,
+                model_id=p.model_id,
+                score=p.score,
+                x_value=p.x_value,
+                x_kind=p.x_kind,
+                pareto_optimal=p.pareto_optimal,
+                dominated_by=p.dominated_by,
+                reportable=p.reportable,
+                safety_gate_passed=p.safety_gate_passed,
+            )
+            for p in pareto_res.latency_frontier
+        ],
+    )
+    sg_res = compute_subgroup_matrix(
+        sg_inputs,
+        prim_compare_metric,
+        baseline_id=base_rid,
+    )
+    sg_schema = SubgroupMatrixSchema(
+        metric=sg_res.metric,
+        detected_field=sg_res.detected_field,
+        categories=sg_res.categories,
+        baseline_id=sg_res.baseline_id,
+        rows=[
+            SubgroupRowSchema(
+                receipt_id=r.receipt_id,
+                run_id=r.run_id,
+                model_id=r.model_id,
+                is_baseline=r.is_baseline,
+                cells={
+                    cat: SubgroupCellSchema(
+                        category=cell.category,
+                        n=cell.n,
+                        score=cell.score,
+                        ci_low=cell.ci_low,
+                        ci_high=cell.ci_high,
+                        delta_vs_baseline=cell.delta_vs_baseline,
+                        critical_harm_count=cell.critical_harm_count,
+                    )
+                    for cat, cell in r.cells.items()
+                },
+            )
+            for r in sg_res.rows
+        ],
+    )
+    prompt_diffs = [
+        _prompt_diff_to_schema(
+            compute_prompt_rubric_diff(
+                base_manifest,
+                cand_manifest,
+                baseline_id=base_rid,
+                candidate_id=cand_rid,
+            )
+        )
+        for cand_rid, _, cand_manifest, _ in loaded
+        if cand_rid != base_rid
+    ]
+
     return CompareResponse(
         runs=runs_out,
         pairwise=pairwise_out,
         category_breakdown=category_breakdown,
+        pareto_frontier=pareto_schema,
+        subgroup_matrix=sg_schema,
+        prompt_rubric_diffs=prompt_diffs,
+    )
+
+
+def _prompt_diff_to_schema(diff: PromptRubricDiff) -> PromptRubricDiffSchema:
+    return PromptRubricDiffSchema(
+        baseline_id=diff.baseline_id,
+        candidate_id=diff.candidate_id,
+        has_changes=diff.has_changes,
+        fields=[
+            FieldDiffSchema(
+                field=f.field,
+                changed=f.changed,
+                hash_only_changed=f.hash_only_changed,
+                baseline_hash=f.baseline_hash,
+                candidate_hash=f.candidate_hash,
+                lines=[DiffHunkLineSchema(kind=ln.kind, text=ln.text) for ln in f.lines],
+            )
+            for f in diff.fields
+        ],
     )
 
 
@@ -633,6 +764,19 @@ def run_ablation_endpoint(
         metric=payload.metric,
         cluster_by=payload.cluster_by,
     )
+    base_arm = next((a for a in arms if a.receipt_id == res.baseline_id), arms[0])
+    abl_diffs = [
+        _prompt_diff_to_schema(
+            compute_prompt_rubric_diff(
+                base_arm.manifest,
+                arm.manifest,
+                baseline_id=base_arm.receipt_id,
+                candidate_id=arm.receipt_id,
+            )
+        )
+        for arm in arms
+        if arm.receipt_id != base_arm.receipt_id
+    ]
     return AblationResponse(
         metric=res.metric,
         baseline_id=res.baseline_id,
@@ -643,6 +787,7 @@ def run_ablation_endpoint(
         n_clusters=res.n_clusters,
         bootstrap_mode=res.bootstrap_mode,
         warnings=res.warnings,
+        prompt_rubric_diffs=abl_diffs,
         rows=[
             AblationRowSchema(
                 receipt_id=r.receipt_id,
@@ -758,72 +903,38 @@ def _compute_receipt_calibration(
     reviews: dict[str, ClinicianReviewRecord],
     manifest: ReceiptManifest,
 ) -> ReceiptCalibrationResponse:
-    prim_metric = next(iter(manifest.metrics.keys()), "exact_match")
-    split_count = 0
-    judge_labels: list[int] = []
-    human_labels: list[int] = []
-    human_crit = 0
-    all_judge_passes = 0
-    all_judge_total = 0
-
-    for sample in samples:
-        if bool(sample.metadata.get("needs_human_review")) or bool(
-            sample.metadata.get("judge_disagreement")
-        ):
-            split_count += 1
-        scores = flatten_sample_scores(sample)
-        auto_score = scores.get("llm_judge", scores.get(prim_metric))
-        if auto_score is not None:
-            all_judge_total += 1
-            if float(auto_score) >= 0.5:
-                all_judge_passes += 1
-
-        rev = reviews.get(sample.sample_id)
-        if rev is not None:
-            if rev.human_verdict == "critical_harm":
-                human_crit += 1
-            if auto_score is not None:
-                judge_labels.append(1 if float(auto_score) >= 0.5 else 0)
-                human_labels.append(1 if rev.human_verdict == "pass" else 0)
-
-    if not judge_labels:
-        return ReceiptCalibrationResponse(
-            receipt_id=receipt_id,
-            graded_count=len(reviews),
-            split_count=split_count,
-            total_samples=len(samples),
-            human_critical_harm_count=human_crit,
-            warnings=["No clinician verdicts recorded yet for calibration."],
-        )
-
-    p_obs = (all_judge_passes / all_judge_total) if all_judge_total > 0 else None
-    rep = compute_calibration_report(
-        judge_labels,
-        human_labels,
-        observed_pass_rate=p_obs,
-        positive_label=1,
+    summary = TriageStore().get_receipt_calibration_summary(
+        receipt_id,
+        samples,
+        manifest,
+        reviews=reviews,
+    )
+    rg_ci = (
+        (summary.rogan_gladen_ci_low, summary.rogan_gladen_ci_high)
+        if summary.rogan_gladen_ci_low is not None and summary.rogan_gladen_ci_high is not None
+        else None
     )
     return ReceiptCalibrationResponse(
-        receipt_id=receipt_id,
-        graded_count=len(reviews),
-        split_count=split_count,
-        total_samples=len(samples),
-        human_critical_harm_count=human_crit,
-        cohens_kappa=rep.cohens_kappa,
-        gwets_ac1=rep.gwets_ac1,
-        krippendorffs_alpha=rep.krippendorffs_alpha,
-        raw_agreement=rep.raw_agreement,
-        tp=rep.tp,
-        fp=rep.fp,
-        tn=rep.tn,
-        fn=rep.fn,
-        sensitivity=rep.sensitivity,
-        sensitivity_ci=rep.sensitivity_ci,
-        specificity=rep.specificity,
-        specificity_ci=rep.specificity_ci,
-        rogan_gladen_accuracy=rep.rogan_gladen_accuracy,
-        rogan_gladen_ci=rep.rogan_gladen_ci,
-        warnings=rep.warnings,
+        receipt_id=summary.receipt_id,
+        graded_count=summary.n_graded,
+        split_count=summary.split_count,
+        total_samples=summary.total_samples,
+        human_critical_harm_count=summary.human_critical_harm_count,
+        cohens_kappa=summary.cohen_kappa,
+        gwets_ac1=summary.gwet_ac1,
+        krippendorffs_alpha=summary.krippendorff_alpha,
+        raw_agreement=summary.raw_agreement,
+        tp=summary.tp,
+        fp=summary.fp,
+        tn=summary.tn,
+        fn=summary.fn,
+        sensitivity=summary.sensitivity,
+        sensitivity_ci=summary.sensitivity_ci,
+        specificity=summary.specificity,
+        specificity_ci=summary.specificity_ci,
+        rogan_gladen_accuracy=summary.rogan_gladen_accuracy,
+        rogan_gladen_ci=rg_ci,
+        warnings=summary.warnings,
     )
 
 

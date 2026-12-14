@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 import zipfile
 from collections.abc import Sequence
@@ -49,6 +50,7 @@ def build_reproducibility_bundle(
         receipt_dirs,
         include_unreportable=include_unreportable,
     )
+    store = triage_store or TriageStore()
     table_res = build_comparison_tables(
         receipt_dirs,
         baseline_id=baseline_id,
@@ -58,19 +60,19 @@ def build_reproducibility_bundle(
         bootstrap_mode=bootstrap_mode,
         ablation_mode=ablation_mode,
         gate_report=gate_report,
+        triage_store=store,
     )
     html_report = build_standalone_html_report(
         receipt_dirs,
         baseline_id=baseline_id,
         metrics=metrics,
         include_unreportable=include_unreportable,
-        triage_store=triage_store,
+        triage_store=store,
         cluster_by=cluster_by,
         bootstrap_mode=bootstrap_mode,
         ablation_mode=ablation_mode,
         gate_report=gate_report,
     )
-    store = triage_store or TriageStore()
     receipt_ids = [b.receipt_id for b in loaded]
 
     entries: dict[str, bytes] = {}
@@ -131,6 +133,19 @@ def build_reproducibility_bundle(
     )
     entries["triage/annotations.csv"] = _assert_clean_text(
         "triage/annotations.csv", store.export_triage_csv(receipt_ids)
+    )
+    entries["triage/clinician_reviews.json"] = _assert_clean_text(
+        "triage/clinician_reviews.json", store.export_clinician_reviews_json(receipt_ids)
+    )
+    cal_payload = [
+        store.get_receipt_calibration_summary(b.receipt_id, b.samples, b.manifest).model_dump(
+            mode="json"
+        )
+        for b in loaded
+    ]
+    entries["triage/calibration_summary.json"] = _assert_clean_text(
+        "triage/calibration_summary.json",
+        json.dumps(cal_payload, indent=2, ensure_ascii=False) + "\n",
     )
 
     sh_lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]

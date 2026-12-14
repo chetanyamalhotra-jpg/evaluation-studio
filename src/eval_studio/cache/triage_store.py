@@ -12,7 +12,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -76,6 +76,32 @@ class ClinicianReviewRecord(BaseModel):
     human_verdict: ClinicianVerdict
     human_note: str = ""
     graded_at: str
+
+
+class ReceiptCalibrationSummary(BaseModel):
+    """Receipt-linked clinician calibration & Rogan-Gladen bias-corrected accuracy."""
+
+    receipt_id: str
+    n_graded: int = 0
+    split_count: int = 0
+    total_samples: int = 0
+    cohen_kappa: float | None = None
+    gwet_ac1: float | None = None
+    krippendorff_alpha: float | None = None
+    raw_agreement: float | None = None
+    tp: int = 0
+    fp: int = 0
+    tn: int = 0
+    fn: int = 0
+    sensitivity: float | None = None
+    sensitivity_ci: tuple[float, float] | None = None
+    specificity: float | None = None
+    specificity_ci: tuple[float, float] | None = None
+    rogan_gladen_accuracy: float | None = None
+    rogan_gladen_ci_low: float | None = None
+    rogan_gladen_ci_high: float | None = None
+    human_critical_harm_count: int = 0
+    warnings: list[str] = Field(default_factory=list)
 
 
 class TriageStore:
@@ -385,3 +411,104 @@ class TriageStore:
                 "SELECT receipt_id, COUNT(*) AS cnt FROM clinician_reviews GROUP BY receipt_id"
             ).fetchall()
         return {str(r["receipt_id"]): int(r["cnt"]) for r in rows}
+
+    def export_clinician_reviews_json(self, receipt_ids: Sequence[str]) -> str:
+        """Export saved clinician reviews across receipts as secret-redacted JSON."""
+        cleaned = [rid.strip() for rid in receipt_ids if rid.strip()]
+        if not cleaned:
+            return "[]\n"
+        placeholders = ", ".join("?" for _ in cleaned)
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM clinician_reviews WHERE receipt_id IN ({placeholders}) "
+                "ORDER BY receipt_id ASC, sample_id ASC",
+                tuple(cleaned),
+            ).fetchall()
+        records = [self._row_to_review(r).model_dump(mode="json") for r in rows]
+        return redact_secrets(json.dumps(records, indent=2, ensure_ascii=False)) + "\n"
+
+    def get_receipt_calibration_summary(
+        self,
+        receipt_id: str,
+        samples: Sequence[Any],
+        manifest: Any,
+        *,
+        reviews: dict[str, ClinicianReviewRecord] | None = None,
+    ) -> ReceiptCalibrationSummary:
+        """Compute receipt-linked clinician calibration and Rogan-Gladen bias-corrected accuracy."""
+        from eval_studio.receipts.triage import flatten_sample_scores
+        from eval_studio.scoring.calibrate import compute_calibration_report
+
+        rev_map = reviews if reviews is not None else self.get_clinician_reviews(receipt_id)
+        metrics_dict = getattr(manifest, "metrics", {}) or {}
+        prim_metric = next(iter(metrics_dict.keys()), "exact_match")
+        split_count = 0
+        judge_labels: list[int] = []
+        human_labels: list[int] = []
+        human_crit = 0
+        all_judge_passes = 0
+        all_judge_total = 0
+
+        for sample in samples:
+            meta = getattr(sample, "metadata", {}) or {}
+            if bool(meta.get("needs_human_review")) or bool(meta.get("judge_disagreement")):
+                split_count += 1
+            scores = flatten_sample_scores(sample)
+            auto_score = scores.get("llm_judge", scores.get(prim_metric))
+            if auto_score is not None:
+                all_judge_total += 1
+                if float(auto_score) >= 0.5:
+                    all_judge_passes += 1
+
+            rev = rev_map.get(sample.sample_id)
+            if rev is not None:
+                if rev.human_verdict == "critical_harm":
+                    human_crit += 1
+                if auto_score is not None:
+                    judge_labels.append(1 if float(auto_score) >= 0.5 else 0)
+                    human_labels.append(1 if rev.human_verdict == "pass" else 0)
+
+        if not judge_labels:
+            return ReceiptCalibrationSummary(
+                receipt_id=receipt_id,
+                n_graded=len(rev_map),
+                split_count=split_count,
+                total_samples=len(samples),
+                human_critical_harm_count=human_crit,
+                warnings=["No clinician verdicts recorded yet for calibration."],
+            )
+
+        p_obs = (all_judge_passes / all_judge_total) if all_judge_total > 0 else None
+        rep = compute_calibration_report(
+            judge_labels,
+            human_labels,
+            observed_pass_rate=p_obs,
+            positive_label=1,
+        )
+        rg_ci_lo: float | None = None
+        rg_ci_hi: float | None = None
+        if rep.rogan_gladen_ci is not None:
+            rg_ci_lo, rg_ci_hi = rep.rogan_gladen_ci
+        return ReceiptCalibrationSummary(
+            receipt_id=receipt_id,
+            n_graded=len(rev_map),
+            split_count=split_count,
+            total_samples=len(samples),
+            cohen_kappa=rep.cohens_kappa,
+            gwet_ac1=rep.gwets_ac1,
+            krippendorff_alpha=rep.krippendorffs_alpha,
+            raw_agreement=rep.raw_agreement,
+            tp=rep.tp,
+            fp=rep.fp,
+            tn=rep.tn,
+            fn=rep.fn,
+            sensitivity=rep.sensitivity,
+            sensitivity_ci=rep.sensitivity_ci,
+            specificity=rep.specificity,
+            specificity_ci=rep.specificity_ci,
+            rogan_gladen_accuracy=rep.rogan_gladen_accuracy,
+            rogan_gladen_ci_low=rg_ci_lo,
+            rogan_gladen_ci_high=rg_ci_hi,
+            human_critical_harm_count=human_crit,
+            warnings=rep.warnings,
+        )

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import statistics
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any, Literal
 
 from eval_studio.core.schema import ScoredSample
@@ -38,6 +40,15 @@ def _sha256_str(value: str | None) -> str | None:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
+def _snapshot_text(value: str | None, *, max_chars: int = 4000) -> str | None:
+    if not value:
+        return None
+    cleaned = redact_secrets(value)
+    if len(cleaned) > max_chars:
+        return cleaned[:max_chars] + "\n...[truncated]"
+    return cleaned
+
+
 def build_harness_config(
     *,
     model_id: str,
@@ -50,6 +61,7 @@ def build_harness_config(
     temperature: float | None = None,
     max_tokens: int | None = None,
     system_prompt: str | None = None,
+    judge_rubric: str | None = None,
 ) -> dict[str, Any]:
     """Build a normalized, secret-redacted harness configuration dictionary."""
     if isinstance(filter_preset, str):
@@ -66,10 +78,14 @@ def build_harness_config(
         "reasoning_effort": reasoning_effort,
         "few_shot_k": int(few_shot_k),
         "prompt_template_hash": _sha256_str(prompt_template),
+        "prompt_template": _snapshot_text(prompt_template),
         "filter_preset": norm_filter,
         "temperature": temperature,
         "max_tokens": max_tokens,
         "system_prompt_hash": _sha256_str(system_prompt),
+        "system_prompt": _snapshot_text(system_prompt),
+        "judge_rubric_hash": _sha256_str(judge_rubric),
+        "judge_rubric": _snapshot_text(judge_rubric),
     }
     redacted = redact_object(raw_cfg)
     return dict(redacted) if isinstance(redacted, dict) else raw_cfg
@@ -165,8 +181,8 @@ class AblationResult:
     cluster_by: str | None
     n_clusters: int | None
     bootstrap_mode: Literal["iid", "cluster"]
-    warnings: list[str] = field(default_factory=list)
-    rows: list[AblationRow] = field(default_factory=list)
+    warnings: list[str] = dataclass_field(default_factory=list)
+    rows: list[AblationRow] = dataclass_field(default_factory=list)
 
 
 def _mean_metric(samples: Sequence[ScoredSample], metric: str) -> float:
@@ -421,4 +437,145 @@ def compute_harness_ablation(
         bootstrap_mode=bootstrap_mode,
         warnings=warnings,
         rows=rows,
+    )
+
+
+@dataclass(frozen=True)
+class DiffHunkLine:
+    """Single line inside a unified prompt/rubric diff."""
+
+    kind: Literal["context", "added", "removed"]
+    text: str
+
+
+@dataclass(frozen=True)
+class FieldDiff:
+    """Unified diff or hash-only change indicator for one prompt/rubric field."""
+
+    field: str
+    changed: bool
+    hash_only_changed: bool
+    baseline_hash: str | None
+    candidate_hash: str | None
+    lines: list[DiffHunkLine] = dataclass_field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PromptRubricDiff:
+    """Prompt, system prompt, and judge rubric diffs between baseline and candidate."""
+
+    baseline_id: str
+    candidate_id: str
+    has_changes: bool
+    fields: list[FieldDiff] = dataclass_field(default_factory=list)
+
+
+def compute_prompt_rubric_diff(
+    baseline_manifest: ReceiptManifest,
+    candidate_manifest: ReceiptManifest,
+    *,
+    baseline_id: str = "",
+    candidate_id: str = "",
+) -> PromptRubricDiff:
+    """Compute secret-redacted line diffs for system_prompt, prompt_template, and judge_rubric."""
+    cfg_a = extract_harness_config(baseline_manifest)
+    cfg_b = extract_harness_config(candidate_manifest)
+    fields_out: list[FieldDiff] = []
+    any_changed = False
+
+    for fname in ("system_prompt", "prompt_template", "judge_rubric"):
+        hash_key = f"{fname}_hash"
+        h_a_raw = cfg_a.get(hash_key)
+        h_b_raw = cfg_b.get(hash_key)
+        h_a = str(h_a_raw) if h_a_raw else None
+        h_b = str(h_b_raw) if h_b_raw else None
+        snap_a_raw = cfg_a.get(fname)
+        snap_b_raw = cfg_b.get(fname)
+        snap_a = redact_secrets(str(snap_a_raw)) if snap_a_raw is not None else None
+        snap_b = redact_secrets(str(snap_b_raw)) if snap_b_raw is not None else None
+
+        if snap_a is not None or snap_b is not None:
+            if (snap_a is None or snap_b is None) and h_a != h_b and (snap_a != snap_b):
+                # One receipt has a snapshot and the other is legacy hash-only
+                if snap_a is None and h_a is not None:
+                    fields_out.append(
+                        FieldDiff(
+                            field=fname,
+                            changed=True,
+                            hash_only_changed=True,
+                            baseline_hash=h_a,
+                            candidate_hash=h_b,
+                            lines=[],
+                        )
+                    )
+                    any_changed = True
+                    continue
+                if snap_b is None and h_b is not None:
+                    fields_out.append(
+                        FieldDiff(
+                            field=fname,
+                            changed=True,
+                            hash_only_changed=True,
+                            baseline_hash=h_a,
+                            candidate_hash=h_b,
+                            lines=[],
+                        )
+                    )
+                    any_changed = True
+                    continue
+
+            a_lines = (snap_a or "").splitlines()
+            b_lines = (snap_b or "").splitlines()
+            changed = a_lines != b_lines
+            hunk_lines: list[DiffHunkLine] = []
+            if changed:
+                any_changed = True
+                for raw_line in difflib.unified_diff(
+                    a_lines,
+                    b_lines,
+                    fromfile="baseline",
+                    tofile="candidate",
+                    n=2,
+                    lineterm="",
+                ):
+                    if raw_line.startswith(("---", "+++", "@@")):
+                        continue
+                    safe_line = redact_secrets(raw_line)
+                    if safe_line.startswith("+"):
+                        hunk_lines.append(DiffHunkLine(kind="added", text=safe_line[1:]))
+                    elif safe_line.startswith("-"):
+                        hunk_lines.append(DiffHunkLine(kind="removed", text=safe_line[1:]))
+                    else:
+                        text_body = safe_line[1:] if safe_line.startswith(" ") else safe_line
+                        hunk_lines.append(DiffHunkLine(kind="context", text=text_body))
+            fields_out.append(
+                FieldDiff(
+                    field=fname,
+                    changed=changed,
+                    hash_only_changed=False,
+                    baseline_hash=h_a,
+                    candidate_hash=h_b,
+                    lines=hunk_lines,
+                )
+            )
+        else:
+            changed = h_a != h_b
+            if changed:
+                any_changed = True
+            fields_out.append(
+                FieldDiff(
+                    field=fname,
+                    changed=changed,
+                    hash_only_changed=changed,
+                    baseline_hash=h_a,
+                    candidate_hash=h_b,
+                    lines=[],
+                )
+            )
+
+    return PromptRubricDiff(
+        baseline_id=baseline_id or baseline_manifest.run_id,
+        candidate_id=candidate_id or candidate_manifest.run_id,
+        has_changes=any_changed,
+        fields=fields_out,
     )

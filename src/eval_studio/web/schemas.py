@@ -506,6 +506,8 @@ class RunStatusResponse(BaseModel):
     receipt_dir: str | None = None
     manifest: dict[str, Any] | None = None
     error: str | None = None
+    receipt_ids: list[str] = Field(default_factory=list)
+    ablation_group_id: str | None = None
 
 
 class RunHistoryItem(BaseModel):
@@ -1004,6 +1006,7 @@ class CompareRunSummary(BaseModel):
     variance_decomposition: VarianceDecompositionSummary | None = None
     n_clusters: int | None = None
     cluster_by: str | None = None
+    clinician_calibration: ReceiptCalibrationResponse | None = None
     metrics: dict[str, CompareMetricEntry]
 
 
@@ -1073,12 +1076,97 @@ class CategoryBreakdownEntry(BaseModel):
     counts: dict[str, int] = Field(default_factory=dict)
 
 
+class ParetoPointSchema(BaseModel):
+    """Single receipt plotted on a cost or latency Pareto frontier."""
+
+    receipt_id: str
+    run_id: str
+    model_id: str
+    score: float
+    x_value: float
+    x_kind: Literal["cost_usd", "median_latency_ms"]
+    pareto_optimal: bool
+    dominated_by: list[str] = Field(default_factory=list)
+    reportable: bool = True
+    safety_gate_passed: bool = True
+
+
+class ParetoFrontierSchema(BaseModel):
+    """Cost and latency Pareto frontiers for compared receipts."""
+
+    metric: str
+    cost_frontier: list[ParetoPointSchema] = Field(default_factory=list)
+    latency_frontier: list[ParetoPointSchema] = Field(default_factory=list)
+
+
+class SubgroupCellSchema(BaseModel):
+    """Single (receipt, category) cell in the Subgroup Heatmap."""
+
+    category: str
+    n: int
+    score: float
+    ci_low: float
+    ci_high: float
+    delta_vs_baseline: float | None = None
+    critical_harm_count: int = 0
+
+
+class SubgroupRowSchema(BaseModel):
+    """Per-receipt row across subgroup categories."""
+
+    receipt_id: str
+    run_id: str
+    model_id: str
+    is_baseline: bool = False
+    cells: dict[str, SubgroupCellSchema] = Field(default_factory=dict)
+
+
+class SubgroupMatrixSchema(BaseModel):
+    """Model x Category subgroup breakdown matrix."""
+
+    metric: str
+    detected_field: str | None = None
+    categories: list[str] = Field(default_factory=list)
+    baseline_id: str | None = None
+    rows: list[SubgroupRowSchema] = Field(default_factory=list)
+
+
+class DiffHunkLineSchema(BaseModel):
+    """Single line inside a prompt/rubric unified diff."""
+
+    kind: Literal["context", "added", "removed"]
+    text: str
+
+
+class FieldDiffSchema(BaseModel):
+    """Diff result for one prompt or rubric field."""
+
+    field: str
+    changed: bool
+    hash_only_changed: bool = False
+    baseline_hash: str | None = None
+    candidate_hash: str | None = None
+    lines: list[DiffHunkLineSchema] = Field(default_factory=list)
+
+
+class PromptRubricDiffSchema(BaseModel):
+    """Prompt, system prompt, and judge rubric diffs between baseline and candidate."""
+
+    baseline_id: str
+    candidate_id: str
+    has_changes: bool
+    fields: list[FieldDiffSchema] = Field(default_factory=list)
+
+
 class CompareResponse(BaseModel):
     """Full multi-run statistical comparison payload."""
 
     runs: list[CompareRunSummary]
     pairwise: list[PairwiseComparison]
     category_breakdown: list[CategoryBreakdownEntry]
+    pareto_frontier: ParetoFrontierSchema | None = None
+    subgroup_matrix: SubgroupMatrixSchema | None = None
+    prompt_rubric_diffs: list[PromptRubricDiffSchema] = Field(default_factory=list)
 
 
 class DiscoveredLocalModelResponse(BaseModel):
@@ -1214,6 +1302,70 @@ class AblationResponse(BaseModel):
     bootstrap_mode: Literal["iid", "cluster"] = "iid"
     warnings: list[str] = Field(default_factory=list)
     rows: list[AblationRowSchema] = Field(default_factory=list)
+    prompt_rubric_diffs: list[PromptRubricDiffSchema] = Field(default_factory=list)
+
+
+class AblationSweepRequest(BaseModel):
+    """Request to estimate or launch a controlled Web Studio ablation sweep (<= 16 arms)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_path: str = Field(min_length=1)
+    model_backend: str = "mock"
+    model_id: str = "mock-deterministic"
+    base_url: str | None = None
+    thinking_values: list[bool] = Field(default_factory=lambda: [False])
+    reasoning_efforts: list[str | None] = Field(default=[None])
+    filter_presets: list[str] = Field(default_factory=lambda: ["none"])
+    few_shot_values: list[int] = Field(default_factory=lambda: [0])
+    limit: int | None = Field(default=None, ge=1)
+    concurrency: int = Field(default=1, ge=1, le=32)
+    max_cost_usd: float | None = Field(default=1.0, ge=0.0)
+    ablation_group_id: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_arm_count(self) -> AblationSweepRequest:
+        n_arms = (
+            max(1, len(self.thinking_values))
+            * max(1, len(self.reasoning_efforts))
+            * max(1, len(self.filter_presets))
+            * max(1, len(self.few_shot_values))
+        )
+        if n_arms < 1 or n_arms > 16:
+            raise ValueError(
+                f"Ablation sweep produces {n_arms} arms; must be between 1 and 16 arms."
+            )
+        return self
+
+
+class AblationSweepArmPreview(BaseModel):
+    """Single arm configuration preview in an ablation sweep."""
+
+    arm_index: int
+    enable_thinking: bool
+    reasoning_effort: str | None = None
+    filter_preset: str
+    few_shot_k: int
+
+
+class AblationSweepEstimateResponse(BaseModel):
+    """Pre-flight cost and arm-count estimate for a Web Studio ablation sweep."""
+
+    n_arms: int
+    arms_preview: list[AblationSweepArmPreview] = Field(default_factory=list)
+    per_arm_usd: float
+    total_usd: float
+    exceeds_max_cost: bool
+    max_cost_usd: float | None = None
+
+
+class AblationSweepLaunchResponse(BaseModel):
+    """Initial response when an ablation sweep is queued."""
+
+    run_id: str
+    ablation_group_id: str
+    n_arms: int
+    status: RunStatusLiteral
 
 
 class GateRequest(BaseModel):

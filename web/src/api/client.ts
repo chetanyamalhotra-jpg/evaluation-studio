@@ -1,6 +1,9 @@
 import type {
   AblationRequest,
   AblationResponse,
+  AblationSweepEstimateResponse,
+  AblationSweepLaunchResponse,
+  AblationSweepRequest,
   BudgetExceededEvent,
   ByokPresetsResponse,
   ByokStatusResponse,
@@ -580,6 +583,18 @@ export const api = {
   getRunStatus: (runId: string, signal?: AbortSignal) =>
     request<RunStatusResponse>(`/api/runs/${encodeURIComponent(runId)}`, {
       signal,
+    }),
+
+  estimateAblationSweep: (payload: AblationSweepRequest) =>
+    request<AblationSweepEstimateResponse>("/api/runs/ablate/estimate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  launchAblationSweep: (payload: AblationSweepRequest) =>
+    request<AblationSweepLaunchResponse>("/api/runs/ablate", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   subscribeRunEvents,

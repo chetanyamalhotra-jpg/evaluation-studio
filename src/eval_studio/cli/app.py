@@ -1440,6 +1440,8 @@ def cmd_ablate(
 
         combos = list(itertools.product(thinking_vals, effort_vals, filter_vals, few_shot_vals))
         remaining_budget = float(max_cost_usd)
+        ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        ablation_group_id = f"ablate-{output.name}-{ts_tag}"
         arms: list[AblationArmInput] = []
 
         for idx, (thk, eff, flt, fs) in enumerate(combos, start=1):
@@ -1466,6 +1468,7 @@ def cmd_ablate(
                 base_url=base_url,
                 filter_names=eff_filters or None,
                 num_fewshot_override=fs,
+                ablation_group_id=ablation_group_id,
             )
             remaining_budget = max(0.0, remaining_budget - float(manifest.total_cost_usd))
             samples_path = arm_dir / "samples.jsonl"

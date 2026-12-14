@@ -13,6 +13,7 @@ from eval_studio.exports.tables import build_comparison_tables, load_receipts_fo
 from eval_studio.gateway.secrets import redact_secrets
 from eval_studio.receipts.triage import flatten_sample_scores
 from eval_studio.receipts.verify import verify_receipt
+from eval_studio.stats.subgroups import compute_subgroup_matrix
 
 
 def _safe_text(raw: Any) -> str:
@@ -104,6 +105,7 @@ def build_standalone_html_report(
     gate_report: Any | None = None,
 ) -> str:
     """Build a single-file offline HTML report with zero external CDN links and strict escaping."""
+    store = triage_store or TriageStore()
     table_res = build_comparison_tables(
         receipt_dirs,
         baseline_id=baseline_id,
@@ -113,12 +115,12 @@ def build_standalone_html_report(
         bootstrap_mode=bootstrap_mode,
         ablation_mode=ablation_mode,
         gate_report=gate_report,
+        triage_store=store,
     )
     loaded, _, _ = load_receipts_for_export(
         receipt_dirs,
         include_unreportable=include_unreportable,
     )
-    store = triage_store or TriageStore()
     primary_metric = table_res.primary_metric
 
     banner_reasons: list[str] = []
@@ -261,6 +263,86 @@ def build_standalone_html_report(
 
     svg_chart = _build_inline_svg_chart(table_res.rows)
     extra_sections_html = ""
+    cal_summaries = [
+        (b, store.get_receipt_calibration_summary(b.receipt_id, b.samples, b.manifest))
+        for b in loaded
+    ]
+    calibrated = [(b, c) for b, c in cal_summaries if c.n_graded > 0]
+    if calibrated:
+        cal_rows_html: list[str] = []
+        for b, c in calibrated:
+            ac1_s = f"{c.gwet_ac1:.3f}" if c.gwet_ac1 is not None else "N/A"
+            sens_s = f"{c.sensitivity * 100:.1f}%" if c.sensitivity is not None else "N/A"
+            spec_s = f"{c.specificity * 100:.1f}%" if c.specificity is not None else "N/A"
+            if (
+                c.rogan_gladen_accuracy is not None
+                and c.rogan_gladen_ci_low is not None
+                and c.rogan_gladen_ci_high is not None
+            ):
+                rg_s = (
+                    f"{c.rogan_gladen_accuracy * 100:.1f}% "
+                    f"[{c.rogan_gladen_ci_low * 100:.1f}%, {c.rogan_gladen_ci_high * 100:.1f}%]"
+                )
+            elif c.rogan_gladen_accuracy is not None:
+                rg_s = f"{c.rogan_gladen_accuracy * 100:.1f}%"
+            else:
+                rg_s = "N/A"
+            cal_rows_html.append(
+                "<tr>"
+                f"<td><code>{_safe_text(b.manifest.model_id)}</code> "
+                f"({_safe_text(b.receipt_id)})</td>"
+                f'<td class="num">{c.n_graded}</td>'
+                f'<td class="num">{_safe_text(ac1_s)}</td>'
+                f'<td class="num">{_safe_text(sens_s)} / {_safe_text(spec_s)}</td>'
+                f'<td class="num">{_safe_text(rg_s)}</td>'
+                f'<td class="num">{c.human_critical_harm_count}</td>'
+                "</tr>"
+            )
+        extra_sections_html += (
+            '<div class="card"><div class="card-hd">'
+            "<span>Clinician Calibration &amp; Bias-Corrected Accuracy</span>"
+            '<span style="color:var(--muted);font-size:13px;">Rogan-Gladen &amp; Gwet\'s AC1</span>'
+            '</div><div style="overflow-x:auto;"><table><thead><tr>'
+            '<th>Model / Run</th><th style="text-align:right;">Graded n</th>'
+            '<th style="text-align:right;">Gwet AC1</th>'
+            '<th style="text-align:right;">Sens / Spec</th>'
+            '<th style="text-align:right;">Bias-Corr. Acc (95% CI)</th>'
+            '<th style="text-align:right;">Human Crit. Harms</th>'
+            f"</tr></thead><tbody>{''.join(cal_rows_html)}</tbody></table></div></div>"
+        )
+
+    subgroup_res = compute_subgroup_matrix(loaded, primary_metric, baseline_id=baseline.receipt_id)
+    if subgroup_res.categories:
+        cat_headers = "".join(
+            f'<th style="text-align:right;">{_safe_text(cat)}</th>'
+            for cat in subgroup_res.categories
+        )
+        sg_rows_html: list[str] = []
+        for srow in subgroup_res.rows:
+            cells_html: list[str] = []
+            for cat in subgroup_res.categories:
+                cell = srow.cells.get(cat)
+                if cell is None:
+                    cells_html.append('<td class="num">--</td>')
+                else:
+                    cells_html.append(
+                        f'<td class="num">{cell.score * 100:.1f}% (n={cell.n})</td>'
+                    )
+            sg_rows_html.append(
+                "<tr>"
+                f"<td><code>{_safe_text(srow.model_id)}</code> ({_safe_text(srow.receipt_id)})</td>"
+                f"{''.join(cells_html)}"
+                "</tr>"
+            )
+        extra_sections_html += (
+            '<div class="card"><div class="card-hd">'
+            "<span>Subgroup Breakdown Heatmap</span>"
+            '<span style="color:var(--muted);font-size:13px;">Field: '
+            f"{_safe_text(subgroup_res.detected_field)}</span>"
+            '</div><div style="overflow-x:auto;"><table><thead><tr>'
+            f"<th>Model / Run</th>{cat_headers}"
+            f"</tr></thead><tbody>{''.join(sg_rows_html)}</tbody></table></div></div>"
+        )
     if ablation_mode and loaded:
         from eval_studio.stats.ablation import AblationArmInput, compute_harness_ablation
 

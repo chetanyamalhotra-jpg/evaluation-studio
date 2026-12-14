@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import uuid
@@ -26,7 +27,7 @@ from eval_studio.core.runner import (
     run_evaluation,
 )
 from eval_studio.core.schema import OlmesConfig, validate_thinking_output_type
-from eval_studio.gateway.cost import CostBudgetExceededError, CostGuard
+from eval_studio.gateway.cost import BudgetLedger, CostBudgetExceededError, CostGuard
 from eval_studio.gateway.secrets import redact_object, redact_secrets
 from eval_studio.paper.compiler import sha256_file
 from eval_studio.tasks.loader import load_samples, load_task_spec
@@ -39,6 +40,10 @@ from eval_studio.web.quick_compare import (
 )
 from eval_studio.web.routes_byok import _PROVIDER_PRESETS
 from eval_studio.web.schemas import (
+    AblationSweepArmPreview,
+    AblationSweepEstimateResponse,
+    AblationSweepLaunchResponse,
+    AblationSweepRequest,
     CostEstimateResponse,
     QuickCompareEstimateResponse,
     QuickCompareLaunchResponse,
@@ -81,6 +86,8 @@ class ActiveRunRecord:
     max_cost_usd: float | None = None
     manifest: dict[str, Any] | None = None
     error: str | None = None
+    receipt_ids: list[str] = field(default_factory=list)
+    ablation_group_id: str | None = None
     events: deque[tuple[int, dict[str, Any]]] = field(
         default_factory=lambda: deque(maxlen=1000)
     )
@@ -765,6 +772,283 @@ def save_quick_compare_task_endpoint(
     return save_quick_compare_task(rec, payload, state)
 
 
+def _expand_ablation_arms(req: AblationSweepRequest) -> list[AblationSweepArmPreview]:
+    thinking_vals = list(dict.fromkeys(req.thinking_values or [False]))
+    effort_vals = list(dict.fromkeys(req.reasoning_efforts or [None]))
+    filter_vals = list(dict.fromkeys(req.filter_presets or ["none"]))
+    few_shot_vals = list(dict.fromkeys(req.few_shot_values or [0]))
+    combos = list(itertools.product(thinking_vals, effort_vals, filter_vals, few_shot_vals))
+    if not combos or len(combos) > 16:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Ablation sweep produces {len(combos)} arms; must be between 1 and 16 arms.",
+        )
+    return [
+        AblationSweepArmPreview(
+            arm_index=idx,
+            enable_thinking=bool(thk),
+            reasoning_effort=eff,
+            filter_preset=str(flt or "none"),
+            few_shot_k=int(fs),
+        )
+        for idx, (thk, eff, flt, fs) in enumerate(combos, start=1)
+    ]
+
+
+@router.post("/ablate/estimate", response_model=AblationSweepEstimateResponse)
+def estimate_ablation_sweep_endpoint(
+    payload: AblationSweepRequest,
+    state: StateDep,
+) -> AblationSweepEstimateResponse:
+    """Estimate pre-flight USD cost and arm count across a Web Studio ablation sweep."""
+    assert_unsafe_plugins_allowed(state, trust_remote_code=False)
+    arms = _expand_ablation_arms(payload)
+    first_arm = arms[0]
+    base_req = RunLaunchRequest(
+        task_path=payload.task_path,
+        model_backend=payload.model_backend,
+        model_id=payload.model_id,
+        base_url=payload.base_url,
+        limit=payload.limit,
+        concurrency=payload.concurrency,
+        filters=[] if first_arm.filter_preset == "none" else [first_arm.filter_preset],
+        enable_thinking=first_arm.enable_thinking,
+        think_end_token="</think>" if first_arm.enable_thinking else None,
+        reasoning_effort=first_arm.reasoning_effort,
+        max_cost_usd=payload.max_cost_usd,
+    )
+    per_arm = _compute_cost_estimate(base_req, state)
+    total_usd = round(per_arm.total_usd * len(arms), 6)
+    exceeds = payload.max_cost_usd is not None and total_usd > payload.max_cost_usd
+    return AblationSweepEstimateResponse(
+        n_arms=len(arms),
+        arms_preview=arms,
+        per_arm_usd=per_arm.total_usd,
+        total_usd=total_usd,
+        exceeds_max_cost=exceeds,
+        max_cost_usd=payload.max_cost_usd,
+    )
+
+
+@router.post("/ablate", response_model=AblationSweepLaunchResponse)
+async def launch_ablation_sweep_endpoint(
+    payload: AblationSweepRequest,
+    state: StateDep,
+) -> AblationSweepLaunchResponse:
+    """Launch a controlled multi-arm ablation sweep sharing an atomic BudgetLedger and SSE."""
+    assert_unsafe_plugins_allowed(state, trust_remote_code=False)
+    task_path = resolve_task_path(payload.task_path, state)
+    try:
+        spec = load_task_spec(task_path, trust_remote_code=False)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=redact_secrets(f"Invalid task spec: {exc}"),
+        ) from exc
+    assert_unsafe_plugins_allowed(
+        state,
+        trust_remote_code=spec.unsafe_code,
+        trust_tier=spec.trust_tier.value,
+    )
+
+    arms = _expand_ablation_arms(payload)
+    samples = load_samples(spec, base_dir=task_path.parent)
+    per_arm_samples = (
+        min(len(samples), payload.limit) if payload.limit is not None else len(samples)
+    )
+    total_sweep_samples = per_arm_samples * len(arms)
+
+    sweep_run_id = f"ablate-{uuid.uuid4().hex[:8]}"
+    ablation_group_id = (payload.ablation_group_id or sweep_run_id).strip()
+    safe_group = _SAFE_ID_RE.sub("_", ablation_group_id).strip("._") or sweep_run_id
+    sweep_root = (state.config.receipts_dir / safe_group).resolve()
+    sweep_root.mkdir(parents=True, exist_ok=True)
+
+    record = ActiveRunRecord(
+        run_id=sweep_run_id,
+        output_dir=sweep_root,
+        status="queued",
+        total_samples=total_sweep_samples,
+        max_cost_usd=payload.max_cost_usd,
+        ablation_group_id=ablation_group_id,
+    )
+    with state.lock:
+        state.runs_state[sweep_run_id] = record
+
+    loop = asyncio.get_running_loop()
+    ledger = BudgetLedger(max_cost_usd=payload.max_cost_usd)
+
+    async def _runner() -> None:
+        record.status = "running"
+        record.push_event(
+            "run_started",
+            {
+                "run_id": sweep_run_id,
+                "ablation_group_id": ablation_group_id,
+                "n_arms": len(arms),
+                "total_samples": total_sweep_samples,
+            },
+        )
+        completed_receipt_ids: list[str] = []
+        cum_completed = 0
+        try:
+            for arm in arms:
+                rem_budget = (
+                    max(0.0, ledger.max_cost_usd - ledger.committed_usd - ledger.reserved_usd)
+                    if ledger.max_cost_usd is not None
+                    else None
+                )
+                if rem_budget is not None and rem_budget <= 0.0:
+                    record.status = "budget_exceeded"
+                    record.error = "Ablation sweep budget cap reached."
+                    record.push_event(
+                        "budget_exceeded",
+                        {
+                            "run_id": sweep_run_id,
+                            "spent_usd": ledger.committed_usd,
+                            "max_cost_usd": payload.max_cost_usd,
+                            "receipt_ids": list(completed_receipt_ids),
+                            "error": record.error,
+                        },
+                    )
+                    return
+
+                arm_dir_name = f"{safe_group}__arm_{arm.arm_index:02d}"
+                arm_dir = (state.config.receipts_dir / arm_dir_name).resolve()
+                arm_dir.mkdir(parents=True, exist_ok=True)
+                eff_filters = [] if arm.filter_preset == "none" else [arm.filter_preset]
+                cfg = EvalRunConfig(
+                    model_backend=payload.model_backend,
+                    model_id=payload.model_id,
+                    enable_thinking=arm.enable_thinking,
+                    think_end_token="</think>" if arm.enable_thinking else None,
+                    reasoning_effort=arm.reasoning_effort,
+                    limit=payload.limit,
+                    concurrency=payload.concurrency,
+                    cache_dir=state.effective_cache_dir(),
+                    limits=RuntimeLimits(max_cost_usd=rem_budget),
+                )
+                record.push_event(
+                    "arm_started",
+                    {
+                        "run_id": sweep_run_id,
+                        "arm_index": arm.arm_index,
+                        "total_arms": len(arms),
+                        "receipt_id": arm_dir_name,
+                        "enable_thinking": arm.enable_thinking,
+                        "reasoning_effort": arm.reasoning_effort,
+                        "filter_preset": arm.filter_preset,
+                        "few_shot_k": arm.few_shot_k,
+                    },
+                )
+
+                arm_base_completed = cum_completed
+                arm_base_spent = ledger.committed_usd
+
+                def _arm_progress(
+                    ev: dict[str, Any],
+                    *,
+                    _base_idx: int = arm_base_completed,
+                    _base_spent: float = arm_base_spent,
+                ) -> None:
+                    if ev.get("event") == "sample_scored":
+                        idx_local = int(ev.get("index", 0))
+                        total_done = _base_idx + idx_local + 1
+                        spent_now = _base_spent + float(ev.get("spent_usd", 0.0))
+
+                        def _apply() -> None:
+                            record.completed_samples = max(record.completed_samples, total_done)
+                            record.spent_usd = max(record.spent_usd, spent_now)
+                            record.push_event(
+                                "sample_scored",
+                                {
+                                    "run_id": sweep_run_id,
+                                    "index": total_done - 1,
+                                    "total": total_sweep_samples,
+                                    "spent_usd": spent_now,
+                                    "latency_ms": ev.get("latency_ms"),
+                                },
+                            )
+
+                        loop.call_soon_threadsafe(_apply)
+
+                manifest = await asyncio.to_thread(
+                    run_evaluation,
+                    task_path,
+                    config=cfg,
+                    output_dir=arm_dir,
+                    base_url=payload.base_url,
+                    on_progress=_arm_progress,
+                    filter_names=eff_filters or None,
+                    num_fewshot_override=arm.few_shot_k,
+                    ablation_group_id=ablation_group_id,
+                )
+                res_id = await ledger.reserve(float(manifest.total_cost_usd))
+                await ledger.reconcile(res_id, float(manifest.total_cost_usd))
+                cum_completed += per_arm_samples
+                completed_receipt_ids.append(arm_dir_name)
+                record.receipt_ids = list(completed_receipt_ids)
+                record.completed_samples = cum_completed
+                record.spent_usd = ledger.committed_usd
+                record.push_event(
+                    "arm_completed",
+                    {
+                        "run_id": sweep_run_id,
+                        "arm_index": arm.arm_index,
+                        "receipt_id": arm_dir_name,
+                        "receipt_ids": list(completed_receipt_ids),
+                        "spent_usd": ledger.committed_usd,
+                    },
+                )
+
+            record.status = "completed"
+            record.push_event(
+                "completed",
+                {
+                    "run_id": sweep_run_id,
+                    "ablation_group_id": ablation_group_id,
+                    "receipt_ids": list(completed_receipt_ids),
+                    "spent_usd": ledger.committed_usd,
+                    "total_samples": total_sweep_samples,
+                },
+            )
+        except CostBudgetExceededError as exc:
+            record.status = "budget_exceeded"
+            record.error = redact_secrets(str(exc))
+            record.push_event(
+                "budget_exceeded",
+                {
+                    "run_id": sweep_run_id,
+                    "spent_usd": max(record.spent_usd, ledger.committed_usd),
+                    "max_cost_usd": payload.max_cost_usd,
+                    "receipt_ids": list(completed_receipt_ids),
+                    "error": record.error,
+                },
+            )
+        except Exception as exc:
+            record.status = "failed"
+            record.error = redact_secrets(str(exc))
+            record.push_event(
+                "error",
+                {
+                    "run_id": sweep_run_id,
+                    "message": record.error,
+                    "receipt_ids": list(completed_receipt_ids),
+                },
+            )
+        finally:
+            record.done = True
+            record.notify.set()
+
+    record.task = asyncio.create_task(_runner())
+    return AblationSweepLaunchResponse(
+        run_id=sweep_run_id,
+        ablation_group_id=ablation_group_id,
+        n_arms=len(arms),
+        status="queued",
+    )
+
+
 @router.get("/{run_id}", response_model=RunStatusResponse)
 def get_run_status(run_id: str, state: StateDep) -> RunStatusResponse:
     """Return current status, progress counters, spend, and manifest (with SQLite fallback)."""
@@ -781,6 +1065,8 @@ def get_run_status(run_id: str, state: StateDep) -> RunStatusResponse:
             receipt_dir=str(record.output_dir) if record.status == "completed" else None,
             manifest=record.manifest,
             error=record.error,
+            receipt_ids=list(record.receipt_ids),
+            ablation_group_id=record.ablation_group_id,
         )
 
     run_store = RunStateStore(state.effective_cache_dir())

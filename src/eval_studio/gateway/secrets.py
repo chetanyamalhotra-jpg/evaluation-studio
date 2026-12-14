@@ -36,10 +36,10 @@ PROVIDER_ENV_VARS: tuple[str, ...] = (
 )
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"sk-or-v1-[A-Za-z0-9_-]{12,}"),
-    re.compile(r"sk-ant-[A-Za-z0-9_-]{12,}"),
-    re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
-    re.compile(r"sk_[A-Za-z0-9_-]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9_])sk-or-v1-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9_])sk-ant-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9_])sk_[A-Za-z0-9_-]{12,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{16,}"),
     re.compile(r"(?i)bearer\s+(?!\(optional\)|\[REDACTED_SECRET\])[A-Za-z0-9._-]{12,}"),
     re.compile(

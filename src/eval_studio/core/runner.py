@@ -1017,6 +1017,7 @@ def run_evaluation(
     filter_names: Sequence[str] | None = None,
     continue_on_error: bool = False,
     num_fewshot_override: int | None = None,
+    ablation_group_id: str | None = None,
 ) -> ReceiptManifest:
     """Execute the full 4-stage evaluation pipeline and write a Portable Eval Receipt bundle."""
     if resume_from is not None and rerun_failed_from is not None:
@@ -1120,6 +1121,7 @@ def run_evaluation(
         "filter_ensembles": [fe.model_dump(mode="json") for fe in spec.filter_ensembles],
         "reasoning_effort": eff_reasoning_effort,
         "continue_on_error": continue_on_error,
+        **({"ablation_group_id": ablation_group_id} if ablation_group_id else {}),
     }
 
     # Hydrate WAL records into lookup map for zero-duplicate mid-run resume
@@ -1997,6 +1999,19 @@ def run_evaluation(
                 str(spec.metadata["system_prompt"])
                 if spec.metadata.get("system_prompt")
                 else None
+            ),
+            judge_rubric=(
+                str(spec.metadata["judge_rubric"])
+                if spec.metadata.get("judge_rubric")
+                else (
+                    str(spec.metadata["rubric"])
+                    if spec.metadata.get("rubric")
+                    else (
+                        str(getattr(judge, "rubric", ""))
+                        if getattr(judge, "rubric", None)
+                        else None
+                    )
+                )
             ),
         ),
     )

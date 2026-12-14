@@ -72,6 +72,7 @@ def export_tables_endpoint(
         state,
         include_unreportable=payload.include_unreportable,
     )
+    store = TriageStore(state.effective_cache_dir())
     try:
         res = build_comparison_tables(
             dirs,
@@ -80,6 +81,7 @@ def export_tables_endpoint(
             include_unreportable=payload.include_unreportable,
             cluster_by=payload.cluster_by,
             bootstrap_mode=payload.bootstrap_mode,
+            triage_store=store,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None

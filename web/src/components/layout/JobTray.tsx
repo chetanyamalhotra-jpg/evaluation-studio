@@ -88,18 +88,35 @@ export function JobTray() {
               </p>
             )}
 
-            {isDone && job.receiptDir && (
+            {isDone && job.kind === "ablation" && job.receiptIds && job.receiptIds.length > 0 ? (
               <button
                 type="button"
                 onClick={() => {
-                  navigate(`/receipts?receipt=${encodeURIComponent(job.receiptDir!)}`);
+                  navigate(
+                    `/compare?runs=${encodeURIComponent(job.receiptIds!.join(","))}&tab=ablations`
+                  );
                   dismissJob(job.jobId);
                 }}
                 className="mt-2 inline-flex cursor-pointer items-center gap-1 text-[13px] font-semibold hover:opacity-85"
                 style={{ color: "var(--accent-emerald)" }}
               >
-                Open receipt <ArrowRight className="h-3.5 w-3.5" />
+                Inspect sweep <ArrowRight className="h-3.5 w-3.5" />
               </button>
+            ) : (
+              isDone &&
+              job.receiptDir && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate(`/receipts?receipt=${encodeURIComponent(job.receiptDir!)}`);
+                    dismissJob(job.jobId);
+                  }}
+                  className="mt-2 inline-flex cursor-pointer items-center gap-1 text-[13px] font-semibold hover:opacity-85"
+                  style={{ color: "var(--accent-emerald)" }}
+                >
+                  Open receipt <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              )
             )}
           </div>
         );

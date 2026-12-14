@@ -51,3 +51,5 @@ Thumbs.db
 # Web Studio frontend dependencies & Vite build artifacts (src/eval_studio/web/static/ IS tracked)
 web/node_modules/
 web/dist/
+web/playwright-report/
+web/test-results/

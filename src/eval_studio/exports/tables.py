@@ -85,6 +85,12 @@ class TableRowData:
     critical_harm_count: int = 0
     safety_gate_passed: bool = True
     severity_weighted_score: float | None = None
+    n_graded: int = 0
+    gwet_ac1: float | None = None
+    rogan_gladen_accuracy: float | None = None
+    rogan_gladen_ci_low: float | None = None
+    rogan_gladen_ci_high: float | None = None
+    human_critical_harm_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -207,6 +213,7 @@ def build_comparison_tables(
     bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto",
     ablation_mode: bool = False,
     gate_report: Any | None = None,
+    triage_store: Any | None = None,
 ) -> TableExportResult:
     """Build publication-ready Markdown and booktabs LaTeX comparison tables."""
     loaded, excluded_ids, warnings = load_receipts_for_export(
@@ -326,6 +333,25 @@ def build_comparison_tables(
                     mcnemar_p = mcnemar_test(scores_a, scores_b).p_value
                     raw_p_val = mcnemar_p
 
+        cal_n = 0
+        cal_ac1: float | None = None
+        cal_rg: float | None = None
+        cal_rg_lo: float | None = None
+        cal_rg_hi: float | None = None
+        cal_crit = 0
+        if triage_store is not None:
+            cal = triage_store.get_receipt_calibration_summary(
+                bundle.receipt_id,
+                bundle.samples,
+                bundle.manifest,
+            )
+            cal_n = cal.n_graded
+            cal_ac1 = cal.gwet_ac1
+            cal_rg = cal.rogan_gladen_accuracy
+            cal_rg_lo = cal.rogan_gladen_ci_low
+            cal_rg_hi = cal.rogan_gladen_ci_high
+            cal_crit = cal.human_critical_harm_count
+
         rows.append(
             TableRowData(
                 receipt_id=bundle.receipt_id,
@@ -354,6 +380,12 @@ def build_comparison_tables(
                 critical_harm_count=bundle.manifest.critical_harm_count,
                 safety_gate_passed=bundle.manifest.safety_gate_passed,
                 severity_weighted_score=bundle.manifest.severity_weighted_score,
+                n_graded=cal_n,
+                gwet_ac1=cal_ac1,
+                rogan_gladen_accuracy=cal_rg,
+                rogan_gladen_ci_low=cal_rg_lo,
+                rogan_gladen_ci_high=cal_rg_hi,
+                human_critical_harm_count=cal_crit,
             )
         )
 
@@ -374,12 +406,16 @@ def build_comparison_tables(
                 }
             )
 
+    any_calibrated = any(r.n_graded > 0 for r in rows)
+    cal_md_hd = " Bias-Corr. Acc (AC1) |" if any_calibrated else ""
+    cal_md_sep = " :--- |" if any_calibrated else ""
     md_lines = [
         f"### Evaluation Comparison (`{primary_metric}`)",
         "",
         "| Model / Run | n (Clusters) | Score (95% CI) | Delta vs Baseline (95% CI) | "
-        "p (raw) | p (BH-FDR) | Safety Gate | Status | Cost (USD) | Median Latency |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- | ---: | ---: |",
+        f"p (raw) | p (BH-FDR) | Safety Gate | Status |{cal_md_hd} Cost (USD) | Median Latency |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |"
+        f"{cal_md_sep} ---: | ---: |",
     ]
     any_exploratory = False
     any_safety_failed = False
@@ -424,9 +460,31 @@ def build_comparison_tables(
             status_s = f"{status_s} (EXPLORATORY)"
         cost_s = f"${r.total_cost_usd:.4f}"
         lat_s = f"{r.median_latency_ms:.1f} ms" if r.median_latency_ms is not None else "N/A"
+        if any_calibrated:
+            if r.n_graded > 0 and r.rogan_gladen_accuracy is not None:
+                ac1_s = f"{r.gwet_ac1:.2f}" if r.gwet_ac1 is not None else "N/A"
+                cal_cell = (
+                    f" {r.rogan_gladen_accuracy * 100:.1f}% "
+                    f"(AC1={ac1_s}, n={r.n_graded}) |"
+                )
+            elif r.n_graded > 0:
+                cal_cell = f" n={r.n_graded} (pending) |"
+            else:
+                cal_cell = " -- |"
+        else:
+            cal_cell = ""
         md_lines.append(
             f"| {label} | {n_s} | {score_s} | {delta_s} | "
-            f"{p_raw_s} | {p_bh_s} | {safety_s} | {status_s} | {cost_s} | {lat_s} |"
+            f"{p_raw_s} | {p_bh_s} | {safety_s} | {status_s} |{cal_cell} {cost_s} | {lat_s} |"
+        )
+
+    if any_calibrated:
+        md_lines.extend(
+            [
+                "",
+                "> **Clinician Calibration:** `Bias-Corr. Acc (AC1)` reports Rogan-Gladen "
+                "prevalence/sensitivity-adjusted accuracy and Gwet's AC1 from clinician verdicts.",
+            ]
         )
 
     if any_safety_failed:
@@ -448,16 +506,21 @@ def build_comparison_tables(
         )
     markdown = redact_secrets("\n".join(md_lines) + "\n")
 
+    col_spec = r"\begin{tabular}{lrrrrrlllrr}" if any_calibrated else r"\begin{tabular}{lrrrrrllrr}"
+    cal_tex_hd = r" & Bias-Corr. Acc (AC1)" if any_calibrated else ""
+    n_cols = 11 if any_calibrated else 10
     tex_lines = [
         r"\begin{table}[t]",
         r"\centering",
-        r"\begin{tabular}{lrrrrrllrr}",
+        col_spec,
         r"\toprule",
         (
             r"Model / Run & $n$ & "
             + escape_latex(primary_metric)
             + r" (95\% CI) & $\Delta$ (95\% CI) & $p_{\text{raw}}$ & "
-            + r"$p_{\text{BH}}$ & Safety Gate & Status & Cost (USD) & Med. Lat. \\"
+            + r"$p_{\text{BH}}$ & Safety Gate & Status"
+            + cal_tex_hd
+            + r" & Cost (USD) & Med. Lat. \\"
         ),
         r"\midrule",
     ]
@@ -499,20 +562,42 @@ def build_comparison_tables(
         status_tex = "UNRESOLVED" if r.unresolved else "ok"
         cost_tex = f"\\${r.total_cost_usd:.4f}"
         lat_tex = f"{r.median_latency_ms:.1f} ms" if r.median_latency_ms is not None else "N/A"
+        if any_calibrated:
+            if r.n_graded > 0 and r.rogan_gladen_accuracy is not None:
+                ac1_s = f"{r.gwet_ac1:.2f}" if r.gwet_ac1 is not None else "N/A"
+                cal_tex = (
+                    " & "
+                    + escape_latex(
+                        f"{r.rogan_gladen_accuracy * 100:.1f}% (AC1={ac1_s}, n={r.n_graded})"
+                    )
+                )
+            elif r.n_graded > 0:
+                cal_tex = " & " + escape_latex(f"n={r.n_graded} (pending)")
+            else:
+                cal_tex = " & --"
+        else:
+            cal_tex = ""
         tex_lines.append(
             f"{label_tex} & {n_tex} & {score_tex} & {delta_tex} & "
-            f"{p_raw_tex} & {p_bh_tex} & {safety_tex} & {status_tex} & {cost_tex} & {lat_tex} \\\\"
+            f"{p_raw_tex} & {p_bh_tex} & {safety_tex} & "
+            f"{status_tex}{cal_tex} & {cost_tex} & {lat_tex} \\\\"
         )
 
     tex_lines.append(r"\bottomrule")
+    if any_calibrated:
+        tex_lines.append(
+            rf"\multicolumn{{{n_cols}}}{{l}}{{\footnotesize \textbf{{Clinician Calibration:}} "
+            r"Rogan-Gladen accuracy and Gwet's AC1 from saved clinician verdicts.} \\"
+        )
     if any_safety_failed:
         tex_lines.append(
-            r"\multicolumn{10}{l}{\footnotesize \textbf{SAFETY GATE FAILED:} "
+            rf"\multicolumn{{{n_cols}}}{{l}}{{\footnotesize \textbf{{SAFETY GATE FAILED:}} "
             r"Includes run(s) exceeding critical harm threshold.} \\"
         )
     if any_exploratory:
         tex_lines.append(
-            r"\multicolumn{10}{l}{\footnotesize \textbf{EXPLORATORY / SELECTION-BIASED:} "
+            rf"\multicolumn{{{n_cols}}}{{l}}{{\footnotesize "
+            r"\textbf{EXPLORATORY / SELECTION-BIASED:} "
             r"Includes non-reportable metric-mode rerun receipt(s).} \\"
         )
     tex_lines.extend(

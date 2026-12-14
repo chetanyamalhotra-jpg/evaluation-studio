@@ -11,7 +11,7 @@ import { api } from "../api/client";
 
 export interface TrackedJob {
   jobId: string;
-  kind: "run" | "quick_compare";
+  kind: "run" | "quick_compare" | "ablation";
   label: string;
   modelId: string;
   status: "running" | "completed" | "budget_exceeded" | "failed";
@@ -21,6 +21,7 @@ export interface TrackedJob {
   maxCostUsd: number;
   lastLatencyMs: number | null;
   receiptDir: string | null;
+  receiptIds?: string[];
   error: string | null;
 }
 
@@ -28,6 +29,7 @@ interface JobTrayContextValue {
   jobs: TrackedJob[];
   registerRunJob: (opts: {
     runId: string;
+    kind?: "run" | "ablation";
     label: string;
     modelId: string;
     total: number;
@@ -70,6 +72,7 @@ export function JobTrayProvider({ children }: { children: ReactNode }) {
   const registerRunJob = useCallback(
     (opts: {
       runId: string;
+      kind?: "run" | "ablation";
       label: string;
       modelId: string;
       total: number;
@@ -77,7 +80,7 @@ export function JobTrayProvider({ children }: { children: ReactNode }) {
     }) => {
       registerExternalJob({
         jobId: opts.runId,
-        kind: "run",
+        kind: opts.kind ?? "run",
         label: opts.label,
         modelId: opts.modelId,
         status: "running",
@@ -124,6 +127,7 @@ export function JobTrayProvider({ children }: { children: ReactNode }) {
                     completed: j.total,
                     spentUsd: data.spent_usd ?? j.spentUsd,
                     receiptDir: dirName,
+                    receiptIds: data.receipt_ids,
                   }
                 : j
             )

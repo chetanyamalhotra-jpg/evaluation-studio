@@ -1,24 +1,20 @@
 import { AlertTriangle, BarChart3, CheckCircle2, Download, ShieldCheck, XCircle } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
-import { useSafeQueryParams } from "../hooks/useSafeNav";
 import {
-  CategoryBreakdownTable,
-  GroupedBarErrorChart,
-  PairedDeltaChart,
-  ParetoScatterChart,
-  RadarProfileChart,
-} from "../components/charts/AnalyticsCharts";
-import {
-  Card,
+  Badge,
   CodeBlock,
   CopyButton,
   EmptyState,
   ErrorBanner,
   LoadingSkeleton,
   SlideDrawer,
-  StatusBadge,
 } from "../components/common";
+import { AblationsPromptDiffTab } from "../components/compare/AblationsPromptDiffTab";
+import { DiffsGateShipTab } from "../components/compare/DiffsGateShipTab";
+import { OverviewFrontierTab } from "../components/compare/OverviewFrontierTab";
+import { SubgroupsCalibrationTab } from "../components/compare/SubgroupsCalibrationTab";
+import { useSafeQueryParams } from "../hooks/useSafeNav";
 import type {
   AblationResponse,
   CompareResponse,
@@ -29,15 +25,9 @@ import type {
   SampleTriageItem,
   SliceExportResponse,
 } from "../types/evalStudio";
-import { formatMetric, formatUsd } from "../utils/format";
+import { formatMetric } from "../utils/format";
 
-const PAIRWISE_FILTER_OPTIONS: { id: PairwiseTriageFilter; label: string }[] = [
-  { id: "all", label: "All" },
-  { id: "model_a_won", label: "Model A Won" },
-  { id: "model_b_won", label: "Model B Won" },
-  { id: "disagreements", label: "Disagreements" },
-  { id: "both_failed", label: "Both Failed" },
-];
+type CompareTab = "overview" | "subgroups" | "ablations" | "diffs";
 
 function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -51,14 +41,25 @@ function triggerBlobDownload(blob: Blob, filename: string) {
 }
 
 export function CompareLabPage() {
+  const { params, setQueryParams } = useSafeQueryParams();
   const [receipts, setReceipts] = useState<ReceiptListItem[]>([]);
   const [includeNonReportable, setIncludeNonReportable] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [baselineId, setBaselineId] = useState<string>("");
+  const [selectedMetric, setSelectedMetric] = useState<string>("");
   const [comparison, setComparison] = useState<CompareResponse | null>(null);
+  const [ablationResult, setAblationResult] = useState<AblationResponse | null>(null);
   const [loadingList, setLoadingList] = useState(true);
   const [comparing, setComparing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [bootstrapMode, setBootstrapMode] = useState<"auto" | "iid" | "cluster">("auto");
+  const [activeTab, setActiveTab] = useState<CompareTab>(() => {
+    const t = params.get("tab");
+    if (t === "subgroups" || t === "ablations" || t === "diffs") return t;
+    if (params.get("view") === "ablation") return "ablations";
+    return "overview";
+  });
+
   const [pairFilters, setPairFilters] = useState<Record<string, PairwiseTriageFilter>>({});
   const [pairSliceSlugs, setPairSliceSlugs] = useState<Record<string, string>>({});
   const [pairSliceResults, setPairSliceResults] = useState<Record<string, SliceExportResponse>>({});
@@ -66,14 +67,13 @@ export function CompareLabPage() {
   const [triageByReceipt, setTriageByReceipt] = useState<
     Record<string, Record<string, SampleTriageItem>>
   >({});
+
   const [exportDrawerOpen, setExportDrawerOpen] = useState(false);
   const [exportTab, setExportTab] = useState<"markdown" | "latex">("markdown");
   const [exportTablesData, setExportTablesData] = useState<ExportTablesResponse | null>(null);
   const [loadingExportTables, setLoadingExportTables] = useState(false);
   const [downloadingFormat, setDownloadingFormat] = useState<"html" | "zip" | null>(null);
-  const [bootstrapMode, setBootstrapMode] = useState<"auto" | "iid" | "cluster">("auto");
-  const [labMode, setLabMode] = useState<"compare" | "ablation">("compare");
-  const [ablationResult, setAblationResult] = useState<AblationResponse | null>(null);
+
   const [gateDrawerOpen, setGateDrawerOpen] = useState(false);
   const [gateRunning, setGateRunning] = useState(false);
   const [gateResult, setGateResult] = useState<GateResponse | null>(null);
@@ -83,7 +83,60 @@ export function CompareLabPage() {
   const [gateMaxHarm, setGateMaxHarm] = useState("0");
   const [gateMaxCost, setGateMaxCost] = useState("");
   const [gateAllowUnreportable, setGateAllowUnreportable] = useState(false);
-  const { params, setQueryParams } = useSafeQueryParams();
+
+  const autoRanRef = useRef(false);
+
+  const executeCompare = useCallback(
+    async (ids: string[], base: string, mode: "auto" | "iid" | "cluster") => {
+      if (ids.length === 0) return;
+      setComparing(true);
+      setError(null);
+      try {
+        const res = await api.compareReceipts({
+          receipt_ids: ids,
+          baseline_id: base || ids[0],
+          bootstrap_iters: 1000,
+          bootstrap_mode: mode,
+        });
+        setComparison(res);
+        if (typeof api.getReceiptSamples === "function") {
+          const uniqueIds = Array.from(
+            new Set(res.pairwise.flatMap((p) => [p.baseline_id, p.challenger_id]))
+          );
+          const entries = await Promise.all(
+            uniqueIds.map(async (id) => {
+              const sampleRes = await api.getReceiptSamples(id, { limit: 200 }).catch(() => null);
+              return [id, sampleRes?.triage_by_sample ?? {}] as const;
+            })
+          );
+          setTriageByReceipt(Object.fromEntries(entries));
+        }
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "Comparison failed.");
+      } finally {
+        setComparing(false);
+      }
+    },
+    []
+  );
+
+  const executeAblation = useCallback(async () => {
+    if (selectedIds.length === 0) return;
+    setComparing(true);
+    setError(null);
+    try {
+      const abl = await api.runAblation({
+        receipt_ids: selectedIds,
+        baseline_id: baselineId || selectedIds[0],
+        cluster_by: bootstrapMode === "iid" ? "none" : "auto",
+      });
+      setAblationResult(abl);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Ablation analysis failed.");
+    } finally {
+      setComparing(false);
+    }
+  }, [selectedIds, baselineId, bootstrapMode]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -97,16 +150,17 @@ export function CompareLabPage() {
           .filter(Boolean);
         const urlBase = params.get("baseline") ?? "";
         const urlCluster = params.get("cluster");
-        const urlView = params.get("view");
         if (urlCluster === "iid" || urlCluster === "cluster" || urlCluster === "auto") {
           setBootstrapMode(urlCluster);
         }
-        if (urlView === "ablation") {
-          setLabMode("ablation");
-        }
         if (urlRuns.length > 0) {
+          const effBase = urlBase && urlRuns.includes(urlBase) ? urlBase : urlRuns[0] ?? "";
           setSelectedIds(urlRuns);
-          setBaselineId(urlBase && urlRuns.includes(urlBase) ? urlBase : urlRuns[0] ?? "");
+          setBaselineId(effBase);
+          if (!autoRanRef.current) {
+            autoRanRef.current = true;
+            void executeCompare(urlRuns, effBase, urlCluster === "iid" || urlCluster === "cluster" ? urlCluster : "auto");
+          }
           return;
         }
         const reportableList = res.receipts.filter((r) => r.reportable !== false);
@@ -133,65 +187,50 @@ export function CompareLabPage() {
         runs: selectedIds.join(","),
         baseline: baselineId || null,
         cluster: bootstrapMode !== "auto" ? bootstrapMode : null,
-        view: labMode === "ablation" ? "ablation" : null,
+        tab: activeTab,
       });
     }
-  }, [selectedIds, baselineId, bootstrapMode, labMode, setQueryParams]);
+  }, [selectedIds, baselineId, bootstrapMode, activeTab, setQueryParams]);
+
+  const visibleReceipts = useMemo(
+    () =>
+      includeNonReportable
+        ? receipts
+        : receipts.filter((r) => r.reportable !== false),
+    [receipts, includeNonReportable]
+  );
+
+  const metricOptions = useMemo(() => {
+    const keys = new Set<string>();
+    for (const r of comparison?.runs ?? []) {
+      for (const k of Object.keys(r.metrics)) keys.add(k);
+    }
+    for (const r of receipts) {
+      if (selectedIds.includes(r.dir_name)) {
+        for (const k of Object.keys(r.metrics)) keys.add(k);
+      }
+    }
+    return Array.from(keys);
+  }, [comparison, receipts, selectedIds]);
+
+  const primaryMetric =
+    (selectedMetric && metricOptions.includes(selectedMetric) ? selectedMetric : metricOptions[0]) ??
+    "exact_match";
+
+  const selectedHasNonReportable = receipts.some(
+    (r) => selectedIds.includes(r.dir_name) && r.reportable === false
+  );
 
   const toggleReceipt = (id: string) => {
     setSelectedIds((prev) => {
       const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
-      if (!next.includes(baselineId)) {
-        setBaselineId(next[0] ?? "");
-      }
+      if (!next.includes(baselineId)) setBaselineId(next[0] ?? "");
       return next;
     });
   };
 
-  const runComparison = async () => {
-    if (selectedIds.length === 0) return;
-    setComparing(true);
-    setError(null);
-    try {
-      if (labMode === "ablation") {
-        const abl = await api.runAblation({
-          receipt_ids: selectedIds,
-          baseline_id: baselineId || selectedIds[0],
-          cluster_by: bootstrapMode === "iid" ? "none" : "auto",
-        });
-        setAblationResult(abl);
-        return;
-      }
-      const res = await api.compareReceipts({
-        receipt_ids: selectedIds,
-        baseline_id: baselineId || selectedIds[0],
-        bootstrap_iters: 1000,
-        bootstrap_mode: bootstrapMode,
-      });
-      setComparison(res);
-      if (typeof api.getReceiptSamples === "function") {
-        const uniqueIds = Array.from(
-          new Set(res.pairwise.flatMap((p) => [p.baseline_id, p.challenger_id]))
-        );
-        const triageEntries = await Promise.all(
-          uniqueIds.map(async (id) => {
-            const sampleRes = await api.getReceiptSamples(id, { limit: 200 }).catch(() => null);
-            return [id, sampleRes?.triage_by_sample ?? {}] as const;
-          })
-        );
-        setTriageByReceipt(Object.fromEntries(triageEntries));
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Comparison failed.");
-    } finally {
-      setComparing(false);
-    }
-  };
-
   const openGateDrawer = () => {
-    const defaultCand =
-      selectedIds.find((id) => id !== baselineId) ?? selectedIds[0] ?? "";
-    setGateCandidateId(defaultCand);
+    setGateCandidateId(selectedIds.find((id) => id !== baselineId) ?? selectedIds[0] ?? "");
     setGateResult(null);
     setGateDrawerOpen(true);
   };
@@ -303,784 +342,274 @@ export function CompareLabPage() {
     }
   };
 
-  const visibleReceipts = includeNonReportable
-    ? receipts
-    : receipts.filter((r) => r.reportable !== false);
-  const hiddenNonReportableCount = receipts.filter((r) => r.reportable === false).length;
-  const hasSelectedNonReportable =
-    comparison?.runs.some(
-      (r) =>
-        r.reportable === false ||
-        (r.audit_flags ?? []).includes("selection_biased_metric_rerun")
-    ) ?? false;
-
-  const selectedReceipts = receipts.filter((r) => selectedIds.includes(r.dir_name));
-  const selectedHasNonReportable =
-    hasSelectedNonReportable ||
-    selectedReceipts.some(
-      (r) =>
-        r.reportable === false ||
-        (r.audit_flags ?? []).includes("selection_biased_metric_rerun")
-    );
-
-  const primaryMetric =
-    comparison?.runs[0] ? Object.keys(comparison.runs[0].metrics)[0] ?? "exact_match" : "exact_match";
+  if (loadingList) {
+    return <LoadingSkeleton lines={5} />;
+  }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1
-            className="text-[26px] font-semibold tracking-[-0.03em]"
-            style={{ color: "var(--text-primary)" }}
-          >
-            Statistical model comparison
-          </h1>
-          <p className="text-ui-base mt-1 max-w-[64ch]" style={{ color: "var(--text-secondary)" }}>
-            Compare receipts with 95% confidence intervals, paired bootstrap deltas, McNemar tests, and item-level diffs.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            className="inline-flex divide-x overflow-hidden rounded-md border"
-            style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
-            role="tablist"
-            aria-label="Compare lab mode"
-          >
-            {(
-              [
-                { id: "compare", label: "Model Comparison" },
-                { id: "ablation", label: "Harness Ablation" },
-              ] as const
-            ).map((tab) => {
-              const active = labMode === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setLabMode(tab.id)}
-                  className="telemetry-transition text-ui-sm cursor-pointer px-3 py-2 font-medium"
-                  style={{
-                    backgroundColor: active ? "var(--bg-selected)" : "transparent",
-                    color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
-                    borderColor: "var(--border-subtle)",
-                  }}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-          <div
-            className="inline-flex divide-x overflow-hidden rounded-md border"
-            style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
-            role="group"
-            aria-label="Bootstrap mode"
-          >
-            {(
-              [
-                { id: "auto", label: "Auto" },
-                { id: "iid", label: "i.i.d." },
-                { id: "cluster", label: "Cluster Bootstrap" },
-              ] as const
-            ).map((opt) => {
-              const active = bootstrapMode === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setBootstrapMode(opt.id)}
-                  className="telemetry-transition text-ui-sm cursor-pointer px-3 py-2 font-medium"
-                  style={{
-                    backgroundColor: active ? "var(--bg-selected)" : "transparent",
-                    color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
-                    borderColor: "var(--border-subtle)",
-                  }}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            disabled={selectedIds.length === 0}
-            onClick={openGateDrawer}
-            className="telemetry-transition text-ui-base inline-flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-            style={{ borderColor: "var(--accent-emerald)", color: "var(--accent-emerald)" }}
-          >
-            <ShieldCheck className="h-4 w-4" />
-            Run CI Gate
-          </button>
-          <button
-            type="button"
-            disabled={selectedIds.length === 0}
-            onClick={() => void openExportPack()}
-            className="telemetry-transition text-ui-base inline-flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-            style={{ borderColor: "var(--accent-cyan)", color: "var(--accent-cyan)" }}
-          >
-            <Download className="h-4 w-4" />
-            Export Pack
-          </button>
-          <button
-            type="button"
-            disabled={selectedIds.length === 0 || comparing}
-            onClick={() => void runComparison()}
-            className="telemetry-transition text-ui-base cursor-pointer rounded-md px-4 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-            style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
-          >
-            {comparing
-              ? "Computing statistics..."
-              : labMode === "ablation"
-                ? `Run ablation (${selectedIds.length})`
-                : `Compare selected (${selectedIds.length})`}
-          </button>
-        </div>
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-[26px] font-semibold tracking-[-0.03em]" style={{ color: "var(--text-primary)" }}>
+          Compare lab and statistical analytics
+        </h1>
+        <p className="text-ui-base mt-1 max-w-[68ch]" style={{ color: "var(--text-secondary)" }}>
+          Pareto frontiers, Model x Category subgroups, receipt-linked Rogan-Gladen calibration,
+          harness ablations, prompt diffs, and CI gates.
+        </p>
       </div>
 
-      {error && <ErrorBanner error={error} />}
+      {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
 
-      {hasSelectedNonReportable && (
-        <div
-          role="alert"
-          className="flex items-start gap-2.5 rounded-md border px-4 py-3 text-ui-sm font-medium"
-          style={{
-            borderColor: "var(--accent-rose)",
-            backgroundColor: "var(--accent-rose-soft)",
-            color: "var(--accent-rose)",
-          }}
-        >
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div>
-            <span className="font-semibold">Exploratory comparison warning: </span>
-            One or more selected receipts carry{" "}
-            <span className="font-mono-num">selection_biased_metric_rerun</span> and are marked
-            non-reportable.
-          </div>
-        </div>
-      )}
-
-      <Card
-        title="Select receipts and baseline"
-        subtitle="Check two or more runs to compare and designate one baseline reference"
-        padding="none"
-        actions={
-          hiddenNonReportableCount > 0 || includeNonReportable ? (
-            <label className="text-ui-sm inline-flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={includeNonReportable}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setIncludeNonReportable(next);
-                  if (!next) {
-                    const allowed = new Set(
-                      receipts.filter((r) => r.reportable !== false).map((r) => r.dir_name)
-                    );
-                    setSelectedIds((prev) => prev.filter((id) => allowed.has(id)));
-                  }
-                }}
-                className="h-4 w-4 accent-[var(--accent-rose)]"
-              />
-              <span style={{ color: "var(--text-secondary)" }}>
-                Include non-reportable / exploratory runs ({hiddenNonReportableCount})
-              </span>
-            </label>
-          ) : undefined
-        }
-      >
-        {loadingList ? (
-          <LoadingSkeleton variant="row" lines={4} />
-        ) : receipts.length === 0 ? (
-          <EmptyState
-            icon={<BarChart3 className="h-7 w-7" />}
-            title="No receipts available to compare"
-            description="Run at least two evaluations first so statistical comparisons can be computed."
-          />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="text-ui-sm w-full text-left">
-              <thead>
-                <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
-                  <th className="w-12 px-5 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
-                    Include
-                  </th>
-                  <th className="px-4 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
-                    Model ID
-                  </th>
-                  <th className="px-4 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
-                    Task
-                  </th>
-                  <th className="px-4 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
-                    Cost
-                  </th>
-                  <th
-                    className="px-5 py-3 text-right font-medium"
-                    style={{ color: "var(--text-secondary)" }}
+      {receipts.length === 0 ? (
+        <EmptyState
+          icon={<BarChart3 className="h-6 w-6" />}
+          title="No receipts available to compare"
+          description="Run an evaluation or Quick Compare and save verified receipts first."
+        />
+      ) : (
+        <>
+          {/* Sticky Liquid Glass Control Strip */}
+          <div className="glass-chrome sticky top-14 z-20 space-y-3 rounded-md p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-[13px]">
+                  <span style={{ color: "var(--text-secondary)" }}>Baseline</span>
+                  <select
+                    aria-label="Baseline receipt"
+                    value={baselineId}
+                    onChange={(e) => setBaselineId(e.target.value)}
+                    className="input-control px-2.5 py-1 text-[13px]"
                   >
-                    Baseline
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                {visibleReceipts.map((r) => {
-                  const checked = selectedIds.includes(r.dir_name);
-                  const isBase = baselineId === r.dir_name;
-                  return (
-                    <tr
-                      key={r.dir_name}
-                      style={{
-                        backgroundColor: checked ? "var(--bg-elevated)" : "transparent",
-                      }}
-                    >
-                      <td className="px-5 py-3">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleReceipt(r.dir_name)}
-                          aria-label={`Include ${r.dir_name}`}
-                          className="h-4 w-4 cursor-pointer accent-[var(--accent-cyan)]"
-                        />
-                      </td>
-                      <td className="font-mono-num px-4 py-3 font-medium">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span>{r.model_id}</span>
-                          {r.safety_gate_passed === false && (
-                            <span
-                              className="font-mono-num text-ui-sm rounded border px-1.5 py-0.5 font-semibold"
-                              style={{
-                                borderColor: "var(--accent-rose)",
-                                color: "var(--accent-rose)",
-                              }}
-                            >
-                              SAFETY GATE FAILED ({r.critical_harm_count ?? 0} critical)
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3" style={{ color: "var(--text-secondary)" }}>
-                        {r.task_name}
-                      </td>
-                      <td className="font-mono-num px-4 py-3">{formatUsd(r.total_cost_usd)}</td>
-                      <td className="px-5 py-3 text-right">
-                        <label className="text-ui-sm inline-flex cursor-pointer items-center gap-2">
-                          <input
-                            type="radio"
-                            name="baseline-receipt"
-                            disabled={!checked}
-                            checked={isBase}
-                            onChange={() => setBaselineId(r.dir_name)}
-                            className="h-4 w-4 accent-[var(--accent-cyan)]"
-                          />
-                          <span
-                            style={{
-                              color: isBase ? "var(--accent-cyan)" : "var(--text-secondary)",
-                            }}
-                          >
-                            {isBase ? "Baseline" : "Select"}
-                          </span>
-                        </label>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
+                    {selectedIds.map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-      {labMode === "ablation" && ablationResult && (
-        <div className="space-y-4">
-          {!ablationResult.model_locked && (
-            <div
-              role="alert"
-              className="flex items-start gap-3 rounded-md border p-4 text-[13px]"
-              style={{
-                borderColor: "var(--accent-rose)",
-                backgroundColor: "rgba(244, 63, 94, 0.08)",
-                color: "var(--accent-rose)",
-              }}
-            >
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <div>
-                <p className="font-semibold">
-                  Mixed-Model Confounder Detected ({ablationResult.model_ids.join(", ")})
-                </p>
-                <p className="mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                  {ablationResult.warnings[0] ??
-                    "Selected arms span multiple model IDs; harness factor attribution is confounded."}
-                </p>
-              </div>
-            </div>
-          )}
+                <label className="flex items-center gap-1.5 text-[13px]">
+                  <span style={{ color: "var(--text-secondary)" }}>Metric</span>
+                  <select
+                    aria-label="Primary metric"
+                    value={primaryMetric}
+                    onChange={(e) => setSelectedMetric(e.target.value)}
+                    className="input-control px-2.5 py-1 text-[13px]"
+                  >
+                    {(metricOptions.length > 0 ? metricOptions : ["exact_match"]).map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-          <Card
-            title={`Harness Ablation Matrix (${ablationResult.metric})`}
-            subtitle={`Varying factors: ${ablationResult.varying_factors.join(", ") || "none"} | Model locked: ${ablationResult.model_locked ? "Yes" : "No"}`}
-            padding="none"
-          >
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-[13px]">
-                <thead>
-                  <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
-                    <th className="px-4 py-2.5 text-left font-medium">Arm</th>
-                    <th className="px-4 py-2.5 text-left font-medium">Varying Factors</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Score</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Delta (95% CI)</th>
-                    <th className="px-4 py-2.5 text-right font-medium">p (BH-FDR)</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Cost Delta</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Latency Delta</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Score/USD</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                  {ablationResult.rows.map((row) => {
-                    const factorText =
-                      Object.entries(row.varying_values)
-                        .map(([k, v]) => `${k}=${String(v)}`)
-                        .join(", ") || "baseline";
-                    const deltaText =
-                      row.delta_vs_baseline != null
-                        ? `${row.delta_vs_baseline >= 0 ? "+" : ""}${(row.delta_vs_baseline * 100).toFixed(2)}%`
-                        : "Baseline";
-                    const ciText =
-                      row.delta_ci_low != null && row.delta_ci_high != null
-                        ? ` [${(row.delta_ci_low * 100).toFixed(1)}%, ${(row.delta_ci_high * 100).toFixed(1)}%]`
-                        : "";
+                <div
+                  role="group"
+                  aria-label="Cluster bootstrap mode"
+                  className="inline-flex divide-x overflow-hidden rounded border"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  {(
+                    [
+                      { id: "auto", label: "Auto" },
+                      { id: "iid", label: "i.i.d." },
+                      { id: "cluster", label: "Cluster Bootstrap" },
+                    ] as const
+                  ).map((m) => {
+                    const active = bootstrapMode === m.id;
                     return (
-                      <tr key={row.receipt_id}>
-                        <td className="font-mono-num px-4 py-3 font-medium">
-                          {row.receipt_id}
-                        </td>
-                        <td className="font-mono-num px-4 py-3" style={{ color: "var(--text-secondary)" }}>
-                          {factorText}
-                        </td>
-                        <td className="font-mono-num px-4 py-3 text-right">
-                          {formatMetric(row.score)}
-                        </td>
-                        <td className="font-mono-num px-4 py-3 text-right">
-                          {deltaText}
-                          {ciText}
-                        </td>
-                        <td className="font-mono-num px-4 py-3 text-right">
-                          {row.p_adj_bh != null ? row.p_adj_bh.toFixed(4) : "N/A"}
-                        </td>
-                        <td className="font-mono-num px-4 py-3 text-right">
-                          {row.cost_delta_usd != null
-                            ? `${row.cost_delta_usd >= 0 ? "+" : ""}${formatUsd(row.cost_delta_usd)}`
-                            : "N/A"}
-                        </td>
-                        <td className="font-mono-num px-4 py-3 text-right">
-                          {row.latency_delta_ms != null
-                            ? `${row.latency_delta_ms >= 0 ? "+" : ""}${row.latency_delta_ms.toFixed(1)} ms`
-                            : "N/A"}
-                        </td>
-                        <td className="font-mono-num px-4 py-3 text-right">
-                          {row.score_delta_per_dollar != null
-                            ? row.score_delta_per_dollar.toFixed(2)
-                            : "N/A"}
-                        </td>
-                      </tr>
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setBootstrapMode(m.id)}
+                        className="cursor-pointer px-2.5 py-1 text-[13px] font-medium"
+                        style={{
+                          backgroundColor: active
+                            ? "var(--accent-cyan-soft)"
+                            : "var(--bg-surface)",
+                          color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {m.label}
+                      </button>
                     );
                   })}
-                </tbody>
-              </table>
-            </div>
-          </Card>
-        </div>
-      )}
+                </div>
+              </div>
 
-      {labMode === "compare" && comparison && (
-        <>
-          {comparison.runs.some((r) => r.safety_gate_passed === false) && (
-            <div
-              role="alert"
-              className="flex items-start gap-3 rounded-md border p-4 text-ui-sm"
-              style={{
-                borderColor: "var(--accent-rose)",
-                backgroundColor: "var(--bg-elevated)",
-              }}
-            >
-              <AlertTriangle
-                className="mt-0.5 h-4 w-4 shrink-0"
-                style={{ color: "var(--accent-rose)" }}
-              />
-              <div>
-                <p className="font-semibold" style={{ color: "var(--accent-rose)" }}>
-                  Clinical Safety Gate Failed
-                </p>
-                <p style={{ color: "var(--text-secondary)" }}>
-                  {comparison.runs
-                    .filter((r) => r.safety_gate_passed === false)
-                    .map(
-                      (r) =>
-                        `${r.model_id} (${r.receipt_id}): ${r.critical_harm_count ?? 0} critical harm failure(s)`
-                    )
-                    .join(" | ")}
-                </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={comparing || selectedIds.length === 0}
+                  onClick={() => void executeCompare(selectedIds, baselineId, bootstrapMode)}
+                  className="cursor-pointer rounded border px-3 py-1.5 text-[13px] font-semibold disabled:opacity-40"
+                  style={{
+                    backgroundColor: "var(--accent-cyan)",
+                    borderColor: "var(--accent-cyan)",
+                    color: "var(--text-inverse)",
+                  }}
+                >
+                  {comparing ? "Comparing..." : "Compare selected"}
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedIds.length === 0}
+                  onClick={() => void openExportPack()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded border px-3 py-1.5 text-[13px] font-medium disabled:opacity-40"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export Pack
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedIds.length === 0}
+                  onClick={openGateDrawer}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded border px-3 py-1.5 text-[13px] font-medium disabled:opacity-40"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Run CI Gate
+                </button>
               </div>
             </div>
-          )}
 
-          {comparison.runs.some((r) => r.variance_decomposition) && (
-            <Card
-              title="Repeat variance decomposition"
-              subtitle="Within-item stochastic run variance vs. between-item difficulty variance"
-              padding="none"
-            >
-              <div className="overflow-x-auto">
-                <table className="text-ui-sm w-full text-left">
-                  <thead>
-                    <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
-                      <th className="px-5 py-2.5 font-medium" style={{ color: "var(--text-secondary)" }}>
-                        Model
-                      </th>
-                      <th className="px-4 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
-                        Within-item var
-                      </th>
-                      <th className="px-4 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
-                        Between-item var
-                      </th>
-                      <th className="px-5 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
-                        ICC (consistency)
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                    {comparison.runs
-                      .filter((r) => r.variance_decomposition)
-                      .map((r) => {
-                        const vd = r.variance_decomposition!;
-                        return (
-                          <tr key={r.receipt_id}>
-                            <td className="font-mono-num px-5 py-2.5 font-medium">{r.model_id}</td>
-                            <td className="font-mono-num px-4 py-2.5 text-right">
-                              {vd.within_item_variance.toFixed(4)}
-                            </td>
-                            <td className="font-mono-num px-4 py-2.5 text-right">
-                              {vd.between_item_variance.toFixed(4)}
-                            </td>
-                            <td className="font-mono-num px-5 py-2.5 text-right">
-                              {vd.icc.toFixed(3)}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                  </tbody>
-                </table>
-              </div>
-            </Card>
-          )}
+            {/* Compact Receipt Picker + Exploratory Toggle */}
+            <div className="flex flex-wrap items-center gap-3 border-t pt-2.5 text-[13px]" style={{ borderColor: "var(--border-subtle)" }}>
+              <label className="flex cursor-pointer items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
+                <input
+                  type="checkbox"
+                  checked={includeNonReportable}
+                  onChange={(e) => setIncludeNonReportable(e.target.checked)}
+                  className="h-4 w-4 accent-[var(--accent-cyan)]"
+                />
+                <span>Include non-reportable / exploratory runs</span>
+              </label>
 
-          <PairedDeltaChart pairwise={comparison.pairwise} runs={comparison.runs} />
-
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <GroupedBarErrorChart runs={comparison.runs} metricKey={primaryMetric} />
-            <ParetoScatterChart runs={comparison.runs} metricKey={primaryMetric} />
-          </div>
-
-          <RadarProfileChart runs={comparison.runs} />
-
-          <CategoryBreakdownTable
-            runs={comparison.runs}
-            entries={comparison.category_breakdown}
-          />
-
-          {comparison.pairwise.map((pair) => (
-            <Card
-              key={`${pair.baseline_id}-${pair.challenger_id}`}
-              title={`Head-to-head: ${pair.challenger_id} vs ${pair.baseline_id}`}
-              subtitle={`Metric: ${pair.metric}`}
-              padding="none"
-              actions={
-                <StatusBadge status={pair.unresolved ? "UNRESOLVED" : "VERIFIED"} />
-              }
-            >
-              <div
-                className="grid grid-cols-1 divide-y border-b sm:grid-cols-4 sm:divide-x sm:divide-y-0"
-                style={{ borderColor: "var(--border-subtle)" }}
-              >
-                <div className="p-4">
-                  <div className="text-ui-sm" style={{ color: "var(--text-secondary)" }}>
-                    Paired bootstrap delta
-                  </div>
-                  <div className="font-mono-num text-ui-lg mt-1 font-semibold">
-                    {(pair.paired_bootstrap.mean_delta * 100).toFixed(2)}%
-                  </div>
-                  <div className="font-mono-num text-ui-sm mt-0.5" style={{ color: "var(--text-muted)" }}>
-                    p (raw) = {(pair.p_value_raw ?? pair.paired_bootstrap.p_value).toFixed(4)}
-                    {pair.p_adj_bh !== undefined && pair.p_adj_bh !== null
-                      ? ` | p (BH-FDR) = ${pair.p_adj_bh.toFixed(4)}`
-                      : ""}
-                  </div>
-                  {pair.multiplicity_flipped && (
-                    <div
-                      className="text-ui-sm mt-1 font-semibold"
-                      style={{ color: "var(--accent-amber)" }}
-                    >
-                      Flipped non-significant after BH-FDR multiplicity correction
-                    </div>
-                  )}
-                  {pair.bootstrap_mode === "cluster" && pair.n_clusters && (
-                    <div className="font-mono-num text-ui-sm mt-0.5" style={{ color: "var(--accent-cyan)" }}>
-                      Cluster bootstrap ({pair.n_clusters} {pair.cluster_by ?? "clusters"})
-                    </div>
-                  )}
-                </div>
-                <div className="p-4">
-                  <div className="text-ui-sm" style={{ color: "var(--text-secondary)" }}>
-                    95% bootstrap CI
-                  </div>
-                  <div className="font-mono-num text-ui-lg mt-1 font-semibold">
-                    [{(pair.paired_bootstrap.ci_low * 100).toFixed(1)}%,{" "}
-                    {(pair.paired_bootstrap.ci_high * 100).toFixed(1)}%]
-                  </div>
-                </div>
-                <div className="p-4">
-                  <div className="text-ui-sm" style={{ color: "var(--text-secondary)" }}>
-                    McNemar significance
-                  </div>
-                  <div className="font-mono-num text-ui-lg mt-1 font-semibold">
-                    {pair.mcnemar ? `p = ${pair.mcnemar.p_value.toFixed(4)}` : "N/A"}
-                  </div>
-                  {pair.mcnemar && (
-                    <div className="font-mono-num text-ui-sm mt-0.5" style={{ color: "var(--text-muted)" }}>
-                      n01={pair.mcnemar.n_01}, n10={pair.mcnemar.n_10}
-                    </div>
-                  )}
-                </div>
-                <div className="p-4">
-                  <div className="text-ui-sm" style={{ color: "var(--text-secondary)" }}>
-                    Decision flip rate
-                  </div>
-                  <div className="font-mono-num text-ui-lg mt-1 font-semibold">
-                    {pair.noise_floor ? formatMetric(pair.noise_floor.flip_rate) : "--"}
-                  </div>
-                  {pair.noise_floor && (
-                    <div className="font-mono-num text-ui-sm mt-0.5" style={{ color: "var(--text-muted)" }}>
-                      {pair.noise_floor.n_flips} / {pair.noise_floor.n_decisions} flips
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {(() => {
-                const pairKey = `${pair.baseline_id}__${pair.challenger_id}`;
-                const activeFilter = pairFilters[pairKey] ?? "all";
-                const filteredDiffs = pair.item_diffs.filter((diff) => {
-                  if (activeFilter === "model_a_won") {
-                    return diff.baseline_score > diff.challenger_score;
-                  }
-                  if (activeFilter === "model_b_won") {
-                    return diff.challenger_score > diff.baseline_score;
-                  }
-                  if (activeFilter === "disagreements") {
-                    return diff.baseline_score !== diff.challenger_score;
-                  }
-                  if (activeFilter === "both_failed") {
-                    return diff.baseline_score === 0 && diff.challenger_score === 0;
-                  }
-                  return true;
-                });
-                const pairSlice = pairSliceResults[pairKey];
-
-                return (
-                  <>
-                    <div
-                      className="space-y-3 border-b px-5 py-3"
+              <div className="flex flex-wrap items-center gap-2">
+                {visibleReceipts.map((r) => {
+                  const checked = selectedIds.includes(r.dir_name);
+                  const prim = Object.values(r.metrics)[0];
+                  return (
+                    <label
+                      key={r.dir_name}
+                      className="flex cursor-pointer items-center gap-1.5 rounded border px-2.5 py-1"
                       style={{
-                        borderColor: "var(--border-subtle)",
-                        backgroundColor: "var(--bg-elevated)",
+                        backgroundColor: checked ? "var(--accent-cyan-soft)" : "var(--bg-surface)",
+                        borderColor: checked ? "var(--accent-cyan)" : "var(--border-subtle)",
+                        color: "var(--text-primary)",
                       }}
                     >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {PAIRWISE_FILTER_OPTIONS.map((opt) => {
-                          const active = activeFilter === opt.id;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() =>
-                                setPairFilters((prev) => ({ ...prev, [pairKey]: opt.id }))
-                              }
-                              className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 font-medium"
-                              style={{
-                                borderColor: active
-                                  ? "var(--accent-cyan)"
-                                  : "var(--border-subtle)",
-                                backgroundColor: active
-                                  ? "var(--bg-selected)"
-                                  : "var(--bg-surface)",
-                                color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            aria-label={`BYOT slice slug for ${pair.baseline_id} vs ${pair.challenger_id}`}
-                            value={pairSliceSlugs[pairKey] ?? ""}
-                            onChange={(e) =>
-                              setPairSliceSlugs((prev) => ({
-                                ...prev,
-                                [pairKey]: e.target.value,
-                              }))
-                            }
-                            placeholder="Optional slice slug"
-                            className="input-control py-1 px-2.5 text-ui-sm"
-                          />
-                          <button
-                            type="button"
-                            disabled={exportingPairKey === pairKey}
-                            onClick={() =>
-                              void handleExportPairSlice(
-                                pairKey,
-                                pair.baseline_id,
-                                pair.challenger_id,
-                                pair.metric,
-                                activeFilter
-                              )
-                            }
-                            className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-3 py-1 font-semibold disabled:opacity-40"
-                            style={{
-                              borderColor: "var(--accent-cyan)",
-                              color: "var(--accent-cyan)",
-                            }}
-                          >
-                            {exportingPairKey === pairKey
-                              ? "Exporting..."
-                              : "Export slice as BYOT task"}
-                          </button>
-                        </div>
-                        {pairSlice && (
-                          <span
-                            className="font-mono-num text-ui-sm"
-                            style={{ color: "var(--accent-emerald)" }}
-                          >
-                            Exported {pairSlice.task_name} ({pairSlice.num_samples} items)
-                          </span>
-                        )}
-                      </div>
-                    </div>
+                      <input
+                        type="checkbox"
+                        aria-label={`Include ${r.dir_name}`}
+                        checked={checked}
+                        onChange={() => toggleReceipt(r.dir_name)}
+                        className="h-3.5 w-3.5 accent-[var(--accent-cyan)]"
+                      />
+                      <span className="font-semibold">{r.model_id}</span>
+                      <span className="font-mono-num" style={{ color: "var(--text-muted)" }}>
+                        {r.dir_name}
+                        {prim ? ` (${formatMetric(prim.value)})` : ""}
+                      </span>
+                      {r.safety_gate_passed === false && (
+                        <Badge variant="rose">
+                          {`SAFETY GATE FAILED (${r.critical_harm_count ?? 0} critical)`}
+                        </Badge>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
 
-                    {filteredDiffs.length > 0 ? (
-                      <div className="overflow-x-auto">
-                        <table className="text-ui-sm w-full text-left">
-                          <thead>
-                            <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
-                              <th
-                                className="px-5 py-3 font-medium"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                Sample ID
-                              </th>
-                              <th
-                                className="px-4 py-3 font-medium"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                Baseline
-                              </th>
-                              <th
-                                className="px-4 py-3 font-medium"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                Challenger
-                              </th>
-                              <th
-                                className="px-4 py-3 font-medium"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                Tags
-                              </th>
-                              <th
-                                className="px-5 py-3 font-medium"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                Target
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                            {filteredDiffs.slice(0, 20).map((diff) => {
-                              const combinedTags = Array.from(
-                                new Set([
-                                  ...(triageByReceipt[pair.baseline_id]?.[diff.sample_id]?.tags ??
-                                    []),
-                                  ...(triageByReceipt[pair.challenger_id]?.[diff.sample_id]
-                                    ?.tags ?? []),
-                                ])
-                              );
-                              return (
-                                <tr key={diff.sample_id}>
-                                  <td className="font-mono-num px-5 py-2.5">{diff.sample_id}</td>
-                                  <td className="font-mono-num px-4 py-2.5">
-                                    {diff.baseline_score} ({diff.baseline_output.slice(0, 36)})
-                                  </td>
-                                  <td className="font-mono-num px-4 py-2.5">
-                                    {diff.challenger_score} ({diff.challenger_output.slice(0, 36)})
-                                  </td>
-                                  <td className="px-4 py-2.5">
-                                    <div className="flex flex-wrap gap-1">
-                                      {combinedTags.length === 0 ? (
-                                        <span style={{ color: "var(--text-muted)" }}>--</span>
-                                      ) : (
-                                        combinedTags.map((tg) => (
-                                          <span
-                                            key={tg}
-                                            className="font-mono-num text-ui-sm rounded border px-1.5 py-0.5"
-                                            style={{
-                                              borderColor: "var(--accent-amber)",
-                                              color: "var(--accent-amber)",
-                                            }}
-                                          >
-                                            {tg}
-                                          </span>
-                                        ))
-                                      )}
-                                    </div>
-                                  </td>
-                                  <td
-                                    className="font-mono-num px-5 py-2.5"
-                                    style={{ color: "var(--text-secondary)" }}
-                                  >
-                                    {String(diff.target).slice(0, 36)}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    ) : (
-                      <div
-                        className="text-ui-sm px-5 py-4"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        Zero item-level score differences matching this filter.
-                      </div>
-                    )}
-                  </>
+            {/* 4 Progressive Tabs */}
+            <div
+              role="tablist"
+              aria-label="Compare lab views"
+              className="flex flex-wrap gap-1 border-t pt-2.5"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              {(
+                [
+                  { id: "overview", label: "Overview & Frontier" },
+                  { id: "subgroups", label: "Subgroups & Calibration" },
+                  { id: "ablations", label: "Harness Ablation & Prompt Diff" },
+                  { id: "diffs", label: "Diffs, Gate & Ship" },
+                ] as const
+              ).map((t) => {
+                const active = activeTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setActiveTab(t.id)}
+                    className="cursor-pointer rounded border px-3 py-1.5 text-[13px] font-semibold"
+                    style={{
+                      backgroundColor: active ? "var(--accent-cyan-soft)" : "var(--bg-surface)",
+                      borderColor: active ? "var(--accent-cyan)" : "var(--border-subtle)",
+                      color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {t.label}
+                  </button>
                 );
-              })()}
-            </Card>
-          ))}
+              })}
+            </div>
+          </div>
+
+          {activeTab === "overview" && (
+            <OverviewFrontierTab comparison={comparison} primaryMetric={primaryMetric} />
+          )}
+          {activeTab === "subgroups" && (
+            <SubgroupsCalibrationTab comparison={comparison} primaryMetric={primaryMetric} />
+          )}
+          {activeTab === "ablations" && (
+            <AblationsPromptDiffTab
+              ablationResult={ablationResult}
+              fallbackDiffs={comparison?.prompt_rubric_diffs}
+              comparing={comparing}
+              onRunAblation={() => void executeAblation()}
+            />
+          )}
+          {activeTab === "diffs" && (
+            <DiffsGateShipTab
+              comparison={comparison}
+              pairFilters={pairFilters}
+              setPairFilters={setPairFilters}
+              pairSliceSlugs={pairSliceSlugs}
+              setPairSliceSlugs={setPairSliceSlugs}
+              pairSliceResults={pairSliceResults}
+              exportingPairKey={exportingPairKey}
+              triageByReceipt={triageByReceipt}
+              onExportPairSlice={(pk, b, c, m, f) => void handleExportPairSlice(pk, b, c, m, f)}
+              onOpenExportPack={() => void openExportPack()}
+              onOpenGateDrawer={openGateDrawer}
+            />
+          )}
         </>
       )}
 
+      {/* CI Regression Gate Drawer */}
       <SlideDrawer
         open={gateDrawerOpen}
         onClose={() => setGateDrawerOpen(false)}
-        title="Automated CI Regression Gate"
+        title="CI Regression Gate"
+        subtitle="5-check integrity, selection-bias, safety, budget, and non-inferiority gate"
       >
-        <div className="space-y-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="space-y-4 p-5">
+          <div className="grid gap-3 sm:grid-cols-2">
             <label className="text-ui-sm block space-y-1">
               <span style={{ color: "var(--text-secondary)" }}>Candidate receipt</span>
               <select
@@ -1144,7 +673,7 @@ export function CompareLabPage() {
             type="button"
             disabled={gateRunning || !gateCandidateId}
             onClick={() => void executeGate()}
-            className="telemetry-transition text-ui-base inline-flex cursor-pointer items-center gap-2 rounded-md px-4 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            className="text-ui-base inline-flex cursor-pointer items-center gap-2 rounded-md px-4 py-2 font-semibold hover:opacity-90 disabled:opacity-50"
             style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
           >
             <ShieldCheck className="h-4 w-4" />
@@ -1170,15 +699,9 @@ export function CompareLabPage() {
                 {gateResult.checks.map((chk) => (
                   <div key={chk.name} className="flex items-start gap-2.5 p-3 text-[13px]">
                     {chk.passed ? (
-                      <CheckCircle2
-                        className="mt-0.5 h-4 w-4 shrink-0"
-                        style={{ color: "var(--accent-emerald)" }}
-                      />
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--accent-emerald)" }} />
                     ) : (
-                      <XCircle
-                        className="mt-0.5 h-4 w-4 shrink-0"
-                        style={{ color: "var(--accent-rose)" }}
-                      />
+                      <XCircle className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--accent-rose)" }} />
                     )}
                     <div>
                       <p className="font-mono-num font-semibold">{chk.name}</p>
@@ -1200,6 +723,7 @@ export function CompareLabPage() {
         </div>
       </SlideDrawer>
 
+      {/* Export Publication Pack Drawer */}
       <SlideDrawer
         open={exportDrawerOpen}
         onClose={() => setExportDrawerOpen(false)}
@@ -1210,15 +734,9 @@ export function CompareLabPage() {
           {selectedHasNonReportable && (
             <div
               className="flex items-start gap-3 rounded-md border p-3.5 text-ui-sm"
-              style={{
-                borderColor: "var(--accent-rose)",
-                backgroundColor: "var(--bg-elevated)",
-              }}
+              style={{ borderColor: "var(--accent-rose)", backgroundColor: "var(--bg-elevated)" }}
             >
-              <AlertTriangle
-                className="mt-0.5 h-4 w-4 shrink-0"
-                style={{ color: "var(--accent-rose)" }}
-              />
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--accent-rose)" }} />
               <div>
                 <p className="font-semibold" style={{ color: "var(--accent-rose)" }}>
                   Selection-biased receipt selected (reportable: false)
@@ -1237,25 +755,21 @@ export function CompareLabPage() {
               type="button"
               disabled={downloadingFormat !== null || selectedIds.length === 0}
               onClick={() => void handleDownloadHtml()}
-              className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-2 rounded-md px-3.5 py-2 font-semibold disabled:opacity-40"
+              className="text-ui-sm inline-flex cursor-pointer items-center gap-2 rounded-md px-3.5 py-2 font-semibold disabled:opacity-40"
               style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
             >
               <Download className="h-4 w-4" />
-              {downloadingFormat === "html"
-                ? "Generating HTML..."
-                : "Download Standalone HTML Report"}
+              {downloadingFormat === "html" ? "Generating HTML..." : "Download Standalone HTML Report"}
             </button>
             <button
               type="button"
               disabled={downloadingFormat !== null || selectedIds.length === 0}
               onClick={() => void handleDownloadBundle()}
-              className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-2 rounded-md border px-3.5 py-2 font-semibold disabled:opacity-40"
+              className="text-ui-sm inline-flex cursor-pointer items-center gap-2 rounded-md border px-3.5 py-2 font-semibold disabled:opacity-40"
               style={{ borderColor: "var(--accent-cyan)", color: "var(--accent-cyan)" }}
             >
               <Download className="h-4 w-4" />
-              {downloadingFormat === "zip"
-                ? "Packaging ZIP..."
-                : "Download Reproducibility Bundle (.zip)"}
+              {downloadingFormat === "zip" ? "Packaging ZIP..." : "Download Reproducibility Bundle (.zip)"}
             </button>
           </div>
 
@@ -1265,14 +779,11 @@ export function CompareLabPage() {
                 <button
                   type="button"
                   onClick={() => setExportTab("markdown")}
-                  className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-3 py-1 font-medium"
+                  className="text-ui-sm cursor-pointer rounded-md border px-3 py-1 font-medium"
                   style={{
-                    borderColor:
-                      exportTab === "markdown" ? "var(--accent-cyan)" : "var(--border-subtle)",
-                    backgroundColor:
-                      exportTab === "markdown" ? "var(--bg-selected)" : "var(--bg-surface)",
-                    color:
-                      exportTab === "markdown" ? "var(--accent-cyan)" : "var(--text-secondary)",
+                    borderColor: exportTab === "markdown" ? "var(--accent-cyan)" : "var(--border-subtle)",
+                    backgroundColor: exportTab === "markdown" ? "var(--bg-selected)" : "var(--bg-surface)",
+                    color: exportTab === "markdown" ? "var(--accent-cyan)" : "var(--text-secondary)",
                   }}
                 >
                   Markdown Table
@@ -1280,12 +791,10 @@ export function CompareLabPage() {
                 <button
                   type="button"
                   onClick={() => setExportTab("latex")}
-                  className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-3 py-1 font-medium"
+                  className="text-ui-sm cursor-pointer rounded-md border px-3 py-1 font-medium"
                   style={{
-                    borderColor:
-                      exportTab === "latex" ? "var(--accent-cyan)" : "var(--border-subtle)",
-                    backgroundColor:
-                      exportTab === "latex" ? "var(--bg-selected)" : "var(--bg-surface)",
+                    borderColor: exportTab === "latex" ? "var(--accent-cyan)" : "var(--border-subtle)",
+                    backgroundColor: exportTab === "latex" ? "var(--bg-selected)" : "var(--bg-surface)",
                     color: exportTab === "latex" ? "var(--accent-cyan)" : "var(--text-secondary)",
                   }}
                 >
@@ -1294,11 +803,7 @@ export function CompareLabPage() {
               </div>
               {exportTablesData && (
                 <CopyButton
-                  value={
-                    exportTab === "markdown"
-                      ? exportTablesData.markdown
-                      : exportTablesData.latex
-                  }
+                  value={exportTab === "markdown" ? exportTablesData.markdown : exportTablesData.latex}
                   label={`Copy ${exportTab === "markdown" ? "Markdown" : "LaTeX"}`}
                 />
               )}
@@ -1311,10 +816,7 @@ export function CompareLabPage() {
                 {exportTablesData.warnings.length > 0 && (
                   <div
                     className="rounded-md border p-3 text-ui-sm"
-                    style={{
-                      borderColor: "var(--accent-amber)",
-                      color: "var(--accent-amber)",
-                    }}
+                    style={{ borderColor: "var(--accent-amber)", color: "var(--accent-amber)" }}
                   >
                     {exportTablesData.warnings.map((w) => (
                       <p key={w}>{w}</p>
@@ -1322,11 +824,7 @@ export function CompareLabPage() {
                   </div>
                 )}
                 <CodeBlock
-                  code={
-                    exportTab === "markdown"
-                      ? exportTablesData.markdown
-                      : exportTablesData.latex
-                  }
+                  code={exportTab === "markdown" ? exportTablesData.markdown : exportTablesData.latex}
                   title={exportTab === "markdown" ? "Markdown comparison" : "LaTeX booktabs"}
                 />
               </>

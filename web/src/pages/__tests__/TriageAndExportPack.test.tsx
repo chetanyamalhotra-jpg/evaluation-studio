@@ -444,9 +444,10 @@ describe("Sprint 3A Error Triage Workbench & Export Publication Pack", () => {
       expect(zipSpy).toHaveBeenCalledTimes(1);
     });
 
-    // Close drawer and run pairwise comparison
+    // Close drawer, run pairwise comparison, and switch to Diffs, Gate & Ship tab
     await user.click(screen.getByRole("button", { name: "Close drawer" }));
     await user.click(screen.getByRole("button", { name: /Compare selected/i }));
+    await user.click(screen.getByRole("tab", { name: /Diffs, Gate & Ship/i }));
     await waitFor(() => {
       expect(screen.getByText("s-1")).toBeInTheDocument();
       expect(screen.getByText("s-2")).toBeInTheDocument();
