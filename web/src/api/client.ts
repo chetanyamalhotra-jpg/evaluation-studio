@@ -7,6 +7,9 @@ import type {
   ByopFetchResponse,
   CalibrateRequest,
   CalibrateResponse,
+  ClinicianReviewResponse,
+  ClinicianVerdict,
+  ColumnInspectResponse,
   CompareRequest,
   CompareResponse,
   CompareSliceExportRequest,
@@ -40,6 +43,7 @@ import type {
   QuickCompareSseEvent,
   QuickCompareStartedEvent,
   QuickCompareStatusResponse,
+  ReceiptCalibrationResponse,
   ReceiptDetailResponse,
   ReceiptSamplesResponse,
   ReceiptsListResponse,
@@ -69,6 +73,7 @@ import type {
   StartersListResponse,
   SubtaskStartedEvent,
   TaskDetailResponse,
+  TaskHealthResponse,
   TaskImportRequest,
   TaskImportResponse,
   TasksListResponse,
@@ -79,6 +84,7 @@ import type {
   ValidateTaskRequest,
   ValidateTaskResponse,
   VerifyReceiptResponse,
+  WorkspaceOverviewResponse,
 } from "../types/evalStudio";
 
 export class ApiError extends Error {
@@ -633,6 +639,7 @@ export const api = {
       status?: "all" | "passed" | "failed" | "truncated";
       triage_filter?: SingleTriageFilter;
       tag?: string;
+      queue?: "needs_human_review" | "critical_harm" | "ungraded" | "stratified_sample";
     },
     signal?: AbortSignal
   ) =>
@@ -748,4 +755,41 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  getWorkspaceOverview: (signal?: AbortSignal) =>
+    request<WorkspaceOverviewResponse>("/api/workspace/overview", { signal }),
+
+  getTaskHealth: (taskId: string, signal?: AbortSignal) =>
+    request<TaskHealthResponse>(
+      `/api/byot/tasks/${encodeURIComponent(taskId)}/health`,
+      { signal }
+    ),
+
+  inspectDatasetColumns: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<ColumnInspectResponse>("/api/byot/inspect-columns", {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  putSampleReview: (
+    receiptId: string,
+    sampleId: string,
+    payload: { human_verdict: ClinicianVerdict | null; human_note?: string }
+  ) =>
+    request<ClinicianReviewResponse>(
+      `/api/receipts/${encodeURIComponent(receiptId)}/samples/${encodeURIComponent(sampleId)}/review`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getReceiptCalibration: (receiptId: string, signal?: AbortSignal) =>
+    request<ReceiptCalibrationResponse>(
+      `/api/receipts/${encodeURIComponent(receiptId)}/calibration`,
+      { signal }
+    ),
 };

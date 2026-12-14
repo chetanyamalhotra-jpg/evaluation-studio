@@ -1,10 +1,13 @@
-import { CheckCircle2, Download, FlaskConical, Save, Scale, Upload } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Download, FlaskConical, Play, Save, Scale, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { Badge, Card, CodeBlock, ErrorBanner, StatusBadge } from "../components/common";
+import { useSafeNavigate } from "../hooks/useSafeNav";
 import type {
   CalibrateResponse,
+  ColumnInspectResponse,
   StarterTemplateItem,
+  TaskHealthResponse,
   TaskSummary,
   ValidateTaskResponse,
 } from "../types/evalStudio";
@@ -43,8 +46,12 @@ export function TestWorkbenchPage() {
   const [validation, setValidation] = useState<ValidateTaskResponse | null>(null);
   const [savedPath, setSavedPath] = useState<string | null>(null);
 
+  const navigate = useSafeNavigate();
   const [calJsonl, setCalJsonl] = useState(STARTER_CALIBRATION);
   const [calResult, setCalResult] = useState<CalibrateResponse | null>(null);
+  const [activeTaskPath, setActiveTaskPath] = useState<string | null>(null);
+  const [taskHealth, setTaskHealth] = useState<TaskHealthResponse | null>(null);
+  const [columnInspect, setColumnInspect] = useState<ColumnInspectResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refreshTasks = async () => {
@@ -110,6 +117,10 @@ export function TestWorkbenchPage() {
       setYamlText(detail.yaml_text);
       const base = path.split("/").pop() ?? "task.yaml";
       setFilename(base);
+      setActiveTaskPath(path);
+      if (typeof api.getTaskHealth === "function") {
+        api.getTaskHealth(path).then(setTaskHealth).catch(() => setTaskHealth(null));
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load task YAML.");
     }
@@ -119,9 +130,15 @@ export function TestWorkbenchPage() {
     if (!file) return;
     setError(null);
     try {
-      const res = await api.uploadDataset(file);
-      const qCol = res.columns[0] ?? "input_text";
-      const tCol = res.columns[1] ?? "target";
+      const [res, insp] = await Promise.all([
+        api.uploadDataset(file),
+        typeof api.inspectDatasetColumns === "function"
+          ? api.inspectDatasetColumns(file).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setColumnInspect(insp);
+      const qCol = insp?.prompt_col ?? res.columns[0] ?? "input_text";
+      const tCol = insp?.reference_col ?? res.columns[1] ?? "target";
       setYamlText(
         `name: ${file.name.replace(/\.[^.]+$/, "")}\nversion: "1.0.0"\ntrust_tier: tier1_zero_code\noutput_type: generate_until\ndataset_path: "${res.dataset_path}"\ndoc_to_text: "{{ ${qCol} }}"\ndoc_to_target: "{{ ${tCol} }}"\nmetrics:\n  - exact_match\n`
       );
@@ -146,7 +163,11 @@ export function TestWorkbenchPage() {
     try {
       const res = await api.saveTask({ filename, yaml_text: yamlText });
       setSavedPath(res.path);
+      setActiveTaskPath(res.path);
       await refreshTasks();
+      if (typeof api.getTaskHealth === "function") {
+        api.getTaskHealth(res.path).then(setTaskHealth).catch(() => setTaskHealth(null));
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to save task.");
     }
@@ -363,6 +384,116 @@ export function TestWorkbenchPage() {
         </Card>
 
         <div className="space-y-6 lg:col-span-5">
+          {(activeTaskPath || taskHealth || columnInspect) && (
+            <Card
+              title="Dataset health & dry-run"
+              subtitle={activeTaskPath ? `Task: ${activeTaskPath}` : "Uploaded dataset column detection"}
+            >
+              <div className="space-y-3 text-[13px]">
+                {columnInspect && (
+                  <div
+                    className="rounded border p-2.5"
+                    style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
+                  >
+                    <p className="font-semibold" style={{ color: "var(--accent-cyan)" }}>
+                      Auto-mapped columns ({columnInspect.filename}, {columnInspect.total_previewed} preview rows)
+                    </p>
+                    <p className="font-mono-num mt-1" style={{ color: "var(--text-secondary)" }}>
+                      prompt={columnInspect.prompt_col ?? "?"} | ref={columnInspect.reference_col ?? "?"}
+                      {columnInspect.cluster_id_col ? ` | cluster=${columnInspect.cluster_id_col}` : ""}
+                    </p>
+                  </div>
+                )}
+
+                {taskHealth && (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="rounded border p-2" style={{ borderColor: "var(--border-subtle)" }}>
+                        <span style={{ color: "var(--text-muted)" }}>Samples</span>
+                        <p className="font-mono-num font-semibold">{taskHealth.total_samples}</p>
+                      </div>
+                      <div className="rounded border p-2" style={{ borderColor: "var(--border-subtle)" }}>
+                        <span style={{ color: "var(--text-muted)" }}>Duplicates</span>
+                        <p
+                          className="font-mono-num font-semibold"
+                          style={{
+                            color:
+                              taskHealth.duplicate_prompt_count > 0
+                                ? "var(--accent-amber)"
+                                : "var(--text-primary)",
+                          }}
+                        >
+                          {taskHealth.duplicate_prompt_count}
+                        </p>
+                      </div>
+                      <div className="rounded border p-2" style={{ borderColor: "var(--border-subtle)" }}>
+                        <span style={{ color: "var(--text-muted)" }}>P95 Tokens</span>
+                        <p className="font-mono-num font-semibold">
+                          {taskHealth.prompt_length_stats.p95_tokens}
+                        </p>
+                      </div>
+                    </div>
+
+                    {taskHealth.cluster_summary.clustered && (
+                      <p className="font-mono-num" style={{ color: "var(--text-secondary)" }}>
+                        Clusters: {taskHealth.cluster_summary.n_clusters} via{" "}
+                        {taskHealth.cluster_summary.detected_cluster_field}
+                      </p>
+                    )}
+
+                    {taskHealth.recommend_clinical_normalize && (
+                      <div
+                        className="flex items-center justify-between gap-2 rounded border p-2.5"
+                        style={{
+                          borderColor: "var(--accent-amber)",
+                          color: "var(--accent-amber)",
+                        }}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <AlertTriangle className="h-4 w-4 shrink-0" />
+                          {taskHealth.unit_bearing_reference_count} unit-bearing reference(s)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => insertFilterPreset("clinical_normalize")}
+                          className="cursor-pointer rounded border px-2 py-0.5 font-semibold"
+                          style={{ borderColor: "var(--accent-cyan)", color: "var(--accent-cyan)" }}
+                        >
+                          Enable clinical_normalize
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeTaskPath && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/run?task=${encodeURIComponent(activeTaskPath)}&limit=5`)
+                      }
+                      className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-semibold hover:opacity-90"
+                      style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
+                    >
+                      <Play className="h-3.5 w-3.5" /> Dry-Run 5 Samples
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/run?task=${encodeURIComponent(activeTaskPath)}`)
+                      }
+                      className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 font-semibold hover:opacity-90"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
+                    >
+                      Evaluate Task
+                    </button>
+                  </div>
+                )}
+              </div>
+            </Card>
+          )}
+
           <Card
             title="Sandboxed Jinja2 preview"
             subtitle="Rendered Sample #0 prompt and static checks"

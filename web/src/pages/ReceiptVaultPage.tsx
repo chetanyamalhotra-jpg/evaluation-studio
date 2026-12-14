@@ -1,21 +1,29 @@
-import { AlertTriangle, RefreshCw, RotateCw, Search, ShieldCheck, ShieldX, Tag } from "lucide-react";
-import { useEffect, useState } from "react";
+import { AlertTriangle, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
 import {
   Card,
   CodeBlock,
-  CopyButton,
-  EmptyState,
   ErrorBanner,
   LoadingSkeleton,
-  MetricPill,
   SlideDrawer,
   StatusBadge,
 } from "../components/common";
+import {
+  ClinicianReviewPanel,
+  type ReviewQueueFilter,
+} from "../components/receipts/ClinicianReviewPanel";
+import { BUILTIN_TRIAGE_TAGS, SampleInspector } from "../components/receipts/SampleInspector";
+import { SampleLedger } from "../components/receipts/SampleLedger";
+import { TriageToolbar } from "../components/receipts/TriageToolbar";
+import { useSafeNavigate, useSafeQueryParams } from "../hooks/useSafeNav";
 import type {
-  MetricCoverageDiff,
+  ClinicianReviewItem,
+  ClinicianVerdict,
+  ReceiptCalibrationResponse,
   ReceiptDetailResponse,
   ReceiptListItem,
+  RescoreResponse,
   SampleTriageItem,
   ScoredSample,
   SingleTriageFilter,
@@ -23,190 +31,205 @@ import type {
   TriageSummaryResponse,
   VerifyReceiptResponse,
 } from "../types/evalStudio";
-import { formatDateTime, formatUsd, shortHash } from "../utils/format";
+import { formatMetric, formatUsd, shortHash } from "../utils/format";
 
-const BUILTIN_TRIAGE_TAGS = [
-  "hallucination",
-  "formatting",
-  "omission",
-  "overclaiming",
-  "unit_error",
-  "reasoning_truncation",
-  "judge_disagreement",
-] as const;
+const PAGE_SIZE = 50;
 
-const TRIAGE_FILTER_OPTIONS: { id: SingleTriageFilter; label: string }[] = [
-  { id: "all", label: "All" },
-  { id: "judge_pass_exact_fail", label: "Judge Pass / Exact Fail" },
-  { id: "clinical_norm_rescue", label: "Clinical Norm Rescue" },
-  { id: "truncated_thinking", label: "Truncated Thinking" },
-  { id: "latency_outlier", label: "Latency Outliers" },
-  { id: "critical_harm", label: "Critical Harm" },
-  { id: "needs_human_review", label: "Judge Split (Human Review)" },
-  { id: "errors_only", label: "Errors" },
-];
+function isTypingElement(target: EventTarget | null): boolean {
+  const el = (target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null);
+  if (!el) return false;
+  const tag = el.tagName?.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable;
+}
 
 export function ReceiptVaultPage() {
+  const navigate = useSafeNavigate();
+  const { params, setQueryParams } = useSafeQueryParams();
+
   const [receipts, setReceipts] = useState<ReceiptListItem[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string>(() => params.get("receipt") ?? "");
   const [detail, setDetail] = useState<ReceiptDetailResponse | null>(null);
   const [samples, setSamples] = useState<ScoredSample[]>([]);
-  const [sampleTotal, setSampleTotal] = useState(0);
-  const [sampleOffset, setSampleOffset] = useState(0);
-  const [sampleStatus, setSampleStatus] = useState<"all" | "passed" | "failed" | "truncated">("all");
-  const [triageFilter, setTriageFilter] = useState<SingleTriageFilter>("all");
-  const [selectedTag, setSelectedTag] = useState<string | null>(null);
-  const [triageBySample, setTriageBySample] = useState<Record<string, SampleTriageItem>>({});
-  const [tagCounts, setTagCounts] = useState<Record<string, number>>({});
+  const [totalSamples, setTotalSamples] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const [selectedSampleId, setSelectedSampleId] = useState<string | null>(
+    () => params.get("sample") ?? null
+  );
+
+  const [triageFilter, setTriageFilter] = useState<SingleTriageFilter>(() => {
+    const t = params.get("triage");
+    return (t as SingleTriageFilter) || "all";
+  });
+  const [statusFilter, setStatusFilter] = useState<"all" | "passed" | "failed" | "truncated">(
+    "all"
+  );
+  const [searchQuery, setSearchQuery] = useState(() => params.get("q") ?? "");
   const [triageSummary, setTriageSummary] = useState<TriageSummaryResponse | null>(null);
+  const [triageBySample, setTriageBySample] = useState<Record<string, SampleTriageItem>>({});
+  const [reviewsBySample, setReviewsBySample] = useState<Record<string, ClinicianReviewItem>>({});
+  const [calibration, setCalibration] = useState<ReceiptCalibrationResponse | null>(null);
+  const [reviewMode, setReviewMode] = useState(() => params.get("view") === "review");
+  const [reviewQueue, setReviewQueue] = useState<ReviewQueueFilter>("all");
+
   const [sliceSlug, setSliceSlug] = useState("");
   const [exportingSlice, setExportingSlice] = useState(false);
-  const [exportedSlice, setExportedSlice] = useState<SliceExportResponse | null>(null);
-  const [noteInput, setNoteInput] = useState("");
-  const [savingTriage, setSavingTriage] = useState(false);
-  const [query, setQuery] = useState("");
+  const [sliceExported, setSliceExported] = useState<SliceExportResponse | null>(null);
+
   const [verifyResult, setVerifyResult] = useState<VerifyReceiptResponse | null>(null);
-  const [drawerSample, setDrawerSample] = useState<ScoredSample | null>(null);
-
+  const [rescoreDrawerOpen, setRescoreDrawerOpen] = useState(false);
   const [availableFilters, setAvailableFilters] = useState<string[]>([]);
-  const [rescoreFilters, setRescoreFilters] = useState<string[]>([]);
-  const [rescoreJudgeModel, setRescoreJudgeModel] = useState("");
-  const [metricDiff, setMetricDiff] = useState<MetricCoverageDiff | null>(null);
-
-  const [failedMode, setFailedMode] = useState<"errors" | "metric">("errors");
-  const [rerunStatus, setRerunStatus] = useState<string | null>(null);
+  const [rescoreFilters, setRescoreFilters] = useState<string[]>(["clinical_normalize"]);
+  const [rescoreResult, setRescoreResult] = useState<RescoreResponse | null>(null);
+  const [rerunning, setRerunning] = useState(false);
+  const [savingTriage, setSavingTriage] = useState(false);
+  const [savingReview, setSavingReview] = useState(false);
 
   const [loading, setLoading] = useState(true);
-  const [rescoring, setRescoring] = useState(false);
-  const [rerunning, setRerunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadList = async () => {
-    setLoading(true);
-    try {
-      const [res, reg] = await Promise.all([api.listReceipts(), api.getRegistries()]);
-      setReceipts(res.receipts);
-      setAvailableFilters(reg.filters);
-      if (res.receipts.length > 0 && !selectedId) {
-        setSelectedId(res.receipts[0]!.dir_name);
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to load receipts.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
-    void loadList();
+    const controller = new AbortController();
+    Promise.all([api.listReceipts(controller.signal), api.getRegistries(controller.signal)])
+      .then(([res, reg]) => {
+        setReceipts(res.receipts);
+        setAvailableFilters(reg.filters);
+        const urlReceipt = params.get("receipt");
+        if (urlReceipt) {
+          setSelectedId(urlReceipt);
+        } else if (res.receipts.length > 0 && !selectedId) {
+          setSelectedId(res.receipts[0]!.dir_name);
+        }
+      })
+      .catch((err: unknown) => {
+        if (err instanceof Error && err.name !== "AbortError") setError(err.message);
+      })
+      .finally(() => setLoading(false));
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
-    setTriageFilter("all");
-    setSelectedTag(null);
-    setExportedSlice(null);
-  }, [selectedId]);
-
-  useEffect(() => {
-    setSampleOffset(0);
-  }, [selectedId, query, sampleStatus, triageFilter, selectedTag]);
+    if (!selectedId) return;
+    setQueryParams({
+      receipt: selectedId,
+      triage: triageFilter !== "all" ? triageFilter : null,
+      q: searchQuery || null,
+      sample: selectedSampleId,
+      view: reviewMode ? "review" : null,
+    });
+  }, [selectedId, triageFilter, searchQuery, selectedSampleId, reviewMode, setQueryParams]);
 
   useEffect(() => {
     if (!selectedId) return;
     const controller = new AbortController();
     setVerifyResult(null);
-    setRerunStatus(null);
-    const summaryPromise =
+    setRescoreResult(null);
+
+    Promise.all([
       typeof api.getTriageSummary === "function"
         ? api.getTriageSummary(selectedId, controller.signal).catch(() => null)
-        : Promise.resolve(null);
-    Promise.all([
+        : Promise.resolve(null),
       api.getReceipt(selectedId, controller.signal),
       api.getReceiptSamples(
         selectedId,
         {
-          offset: sampleOffset,
-          limit: 50,
-          q: query || undefined,
-          status: sampleStatus,
+          offset,
+          limit: PAGE_SIZE,
+          q: searchQuery.trim() || undefined,
+          status: statusFilter,
           triage_filter: triageFilter,
-          tag: selectedTag || undefined,
+          queue: reviewMode && reviewQueue !== "all" ? reviewQueue : undefined,
         },
         controller.signal
       ),
-      summaryPromise,
+      reviewMode && typeof api.getReceiptCalibration === "function"
+        ? api.getReceiptCalibration(selectedId, controller.signal).catch(() => null)
+        : Promise.resolve(null),
     ])
-      .then(([d, s, summary]) => {
-        setDetail(d);
-        setSamples(s.samples);
-        setSampleTotal(s.total);
-        setTriageBySample(s.triage_by_sample ?? {});
-        setTagCounts(s.tag_counts ?? summary?.tag_counts ?? {});
-        setTriageSummary(summary);
-        setMetricDiff(d.manifest.metric_diff ?? null);
+      .then(([summaryRes, detailRes, samplesRes, calRes]) => {
+        setTriageSummary(summaryRes);
+        setDetail(detailRes);
+        setSamples(samplesRes.samples);
+        setTotalSamples(samplesRes.total);
+        setTriageBySample(samplesRes.triage_by_sample ?? {});
+        setReviewsBySample(samplesRes.reviews_by_sample ?? {});
+        if (calRes) setCalibration(calRes);
+        if (samplesRes.samples.length > 0) {
+          setSelectedSampleId((prev) =>
+            prev && samplesRes.samples.some((s) => s.sample_id === prev)
+              ? prev
+              : samplesRes.samples[0]!.sample_id
+          );
+        } else {
+          setSelectedSampleId(null);
+        }
       })
       .catch((err: unknown) => {
         if (err instanceof Error && err.name !== "AbortError") setError(err.message);
       });
+
     return () => controller.abort();
-  }, [selectedId, query, sampleOffset, sampleStatus, triageFilter, selectedTag]);
+  }, [selectedId, offset, searchQuery, statusFilter, triageFilter, reviewMode, reviewQueue]);
 
-  const openSampleDrawer = (sample: ScoredSample) => {
-    setDrawerSample(sample);
-    setNoteInput(triageBySample[sample.sample_id]?.note ?? "");
-  };
+  const handleToggleTag = useCallback(
+    async (sampleId: string, tag: string) => {
+      if (!selectedId) return;
+      const prevRecord = triageBySample[sampleId];
+      const prevTags = prevRecord?.tags ?? [];
+      const nextTags = prevTags.includes(tag)
+        ? prevTags.filter((t) => t !== tag)
+        : [...prevTags, tag];
+      const note = prevRecord?.note ?? "";
 
-  const handleToggleTag = async (sampleId: string, tag: string) => {
+      // Optimistic update
+      setTriageBySample((prev) => ({
+        ...prev,
+        [sampleId]: {
+          receipt_id: selectedId,
+          sample_id: sampleId,
+          tags: nextTags,
+          note,
+          updated_at_utc: new Date().toISOString(),
+        },
+      }));
+      setSavingTriage(true);
+      setError(null);
+      try {
+        const res = await api.setSampleTriage(selectedId, sampleId, { tags: nextTags, note });
+        if (res.triage) {
+          setTriageBySample((prev) => ({ ...prev, [sampleId]: res.triage! }));
+        } else {
+          setTriageBySample((prev) => {
+            const copy = { ...prev };
+            delete copy[sampleId];
+            return copy;
+          });
+        }
+      } catch (err: unknown) {
+        // Rollback
+        setTriageBySample((prev) => {
+          if (prevRecord) return { ...prev, [sampleId]: prevRecord };
+          const copy = { ...prev };
+          delete copy[sampleId];
+          return copy;
+        });
+        setError(err instanceof Error ? err.message : "Failed to save triage tag.");
+      } finally {
+        setSavingTriage(false);
+      }
+    },
+    [selectedId, triageBySample]
+  );
+
+  const handleSaveNote = async (sampleId: string, note: string) => {
     if (!selectedId) return;
-    const current = triageBySample[sampleId];
-    const currentTags = current?.tags ?? [];
-    const nextTags = currentTags.includes(tag)
-      ? currentTags.filter((t) => t !== tag)
-      : [...currentTags, tag];
+    const tags = triageBySample[sampleId]?.tags ?? [];
     setSavingTriage(true);
     setError(null);
     try {
-      const res = await api.setSampleTriage(selectedId, sampleId, {
-        tags: nextTags,
-        note: noteInput,
-      });
-      setTriageBySample((prev) => {
-        const next = { ...prev };
-        if (res.triage) {
-          next[sampleId] = res.triage;
-        } else {
-          delete next[sampleId];
-        }
-        return next;
-      });
-      setTagCounts(res.tag_counts);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to save sample triage.");
-    } finally {
-      setSavingTriage(false);
-    }
-  };
-
-  const handleSaveNote = async (sampleId: string) => {
-    if (!selectedId) return;
-    const currentTags = triageBySample[sampleId]?.tags ?? [];
-    setSavingTriage(true);
-    setError(null);
-    try {
-      const res = await api.setSampleTriage(selectedId, sampleId, {
-        tags: currentTags,
-        note: noteInput,
-      });
-      setTriageBySample((prev) => {
-        const next = { ...prev };
-        if (res.triage) {
-          next[sampleId] = res.triage;
-        } else {
-          delete next[sampleId];
-        }
-        return next;
-      });
-      setTagCounts(res.tag_counts);
+      const res = await api.setSampleTriage(selectedId, sampleId, { tags, note });
+      if (res.triage) {
+        setTriageBySample((prev) => ({ ...prev, [sampleId]: res.triage! }));
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to save reviewer note.");
     } finally {
@@ -214,30 +237,119 @@ export function ReceiptVaultPage() {
     }
   };
 
+  const handleSubmitVerdict = useCallback(
+    async (sampleId: string, verdict: ClinicianVerdict | null) => {
+      if (!selectedId) return;
+      const prevReview = reviewsBySample[sampleId];
+      // Optimistic update
+      setReviewsBySample((prev) => {
+        const copy = { ...prev };
+        if (verdict === null) {
+          delete copy[sampleId];
+        } else {
+          copy[sampleId] = {
+            receipt_id: selectedId,
+            sample_id: sampleId,
+            human_verdict: verdict,
+            human_note: prevReview?.human_note ?? "",
+            graded_at: new Date().toISOString(),
+          };
+        }
+        return copy;
+      });
+      setSavingReview(true);
+      setError(null);
+      try {
+        const res = await api.putSampleReview(selectedId, sampleId, {
+          human_verdict: verdict,
+          human_note: prevReview?.human_note ?? "",
+        });
+        setCalibration(res.calibration);
+        if (res.review) {
+          setReviewsBySample((prev) => ({ ...prev, [sampleId]: res.review! }));
+        }
+      } catch (err: unknown) {
+        // Rollback
+        setReviewsBySample((prev) => {
+          const copy = { ...prev };
+          if (prevReview) copy[sampleId] = prevReview;
+          else delete copy[sampleId];
+          return copy;
+        });
+        setError(err instanceof Error ? err.message : "Failed to save clinician verdict.");
+      } finally {
+        setSavingReview(false);
+      }
+    },
+    [selectedId, reviewsBySample]
+  );
+
+  // Optimistic keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || isTypingElement(e.target)) return;
+      if (samples.length === 0) return;
+
+      const curIdx = samples.findIndex((s) => s.sample_id === selectedSampleId);
+      if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const nextIdx = curIdx < 0 ? 0 : Math.min(samples.length - 1, curIdx + 1);
+        setSelectedSampleId(samples[nextIdx]!.sample_id);
+        return;
+      }
+      if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const prevIdx = curIdx <= 0 ? 0 : curIdx - 1;
+        setSelectedSampleId(samples[prevIdx]!.sample_id);
+        return;
+      }
+
+      if (!selectedSampleId) return;
+      const num = Number.parseInt(e.key, 10);
+      if (num >= 1 && num <= BUILTIN_TRIAGE_TAGS.length) {
+        e.preventDefault();
+        void handleToggleTag(selectedSampleId, BUILTIN_TRIAGE_TAGS[num - 1]!);
+        return;
+      }
+
+      if (reviewMode) {
+        const k = e.key.toLowerCase();
+        if (k === "p") {
+          e.preventDefault();
+          void handleSubmitVerdict(selectedSampleId, "pass");
+        } else if (k === "f") {
+          e.preventDefault();
+          void handleSubmitVerdict(selectedSampleId, "fail");
+        } else if (k === "h") {
+          e.preventDefault();
+          void handleSubmitVerdict(selectedSampleId, "critical_harm");
+        } else if (k === "u") {
+          e.preventDefault();
+          void handleSubmitVerdict(selectedSampleId, null);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [samples, selectedSampleId, reviewMode, handleToggleTag, handleSubmitVerdict]);
+
   const handleExportSlice = async () => {
-    if (!selectedId) return;
+    if (!selectedId || !sliceSlug.trim()) return;
     setExportingSlice(true);
     setError(null);
     try {
       const res = await api.exportReceiptSlice(selectedId, {
-        slug: sliceSlug.trim() || `${selectedId}_${triageFilter}`,
+        slug: sliceSlug.trim(),
         triage_filter: triageFilter,
-        tag: selectedTag || undefined,
-        q: query || undefined,
-        status: sampleStatus,
+        q: searchQuery.trim() || null,
+        status: statusFilter,
       });
-      setExportedSlice(res);
+      setSliceExported(res);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to export slice as BYOT task.");
+      setError(err instanceof Error ? err.message : "Slice export failed.");
     } finally {
       setExportingSlice(false);
     }
-  };
-
-  const toggleRescoreFilter = (name: string) => {
-    setRescoreFilters((prev) =>
-      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
-    );
   };
 
   const handleVerify = async () => {
@@ -253,20 +365,15 @@ export function ReceiptVaultPage() {
 
   const handleOfflineRescore = async () => {
     if (!selectedId) return;
-    setRescoring(true);
     setError(null);
     try {
       const res = await api.rescoreReceipt(selectedId, {
-        filters: rescoreFilters.length > 0 ? rescoreFilters : undefined,
-        judge_model: rescoreJudgeModel.trim() || undefined,
+        filters: rescoreFilters,
+        output_name: `${selectedId}_rescored`,
       });
-      setMetricDiff(res.metric_diff ?? res.manifest.metric_diff ?? null);
-      await loadList();
-      setSelectedId(res.receipt_id);
+      setRescoreResult(res);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Offline re-scoring failed.");
-    } finally {
-      setRescoring(false);
+      setError(err instanceof Error ? err.message : "Offline re-score failed.");
     }
   };
 
@@ -274,852 +381,324 @@ export function ReceiptVaultPage() {
     if (!selectedId) return;
     setRerunning(true);
     setError(null);
-    setRerunStatus("Running failed items...");
     try {
-      const launched = await api.rerunFailedReceipt(selectedId, {
-        failed_mode: failedMode,
-      });
-      const stop = api.subscribeRunEvents(launched.run_id, {
-        onCompleted: () => {
-          setRerunning(false);
-          setRerunStatus(`Completed re-run into ${launched.output_dir}`);
-          void loadList().then(() => setSelectedId(launched.output_dir));
-          stop();
-        },
-        onBudgetExceeded: (ev) => {
-          setRerunning(false);
-          setError(ev.error);
-          setRerunStatus("Budget cap reached during re-run.");
-          stop();
-        },
-        onError: (ev) => {
-          setRerunning(false);
-          setError(ev.message);
-          setRerunStatus("Re-run failed.");
-          stop();
-        },
-      });
+      await api.rerunFailedReceipt(selectedId, { failed_mode: "errors" });
+      const list = await api.listReceipts();
+      setReceipts(list.receipts);
     } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Re-run failed items request failed.");
+    } finally {
       setRerunning(false);
-      setRerunStatus(null);
-      setError(err instanceof Error ? err.message : "Failed to start re-run of failed items.");
     }
   };
 
-  const filterOptions =
-    availableFilters.length > 0 ? availableFilters : ["clinical_normalize"];
+  const activeSample = useMemo(
+    () => samples.find((s) => s.sample_id === selectedSampleId) ?? null,
+    [samples, selectedSampleId]
+  );
+
+  if (loading) {
+    return (
+      <div className="space-y-6">
+        <LoadingSkeleton lines={8} />
+      </div>
+    );
+  }
+
+  const manifest = detail?.manifest;
+  const isNonReportable =
+    manifest != null &&
+    (manifest.reportable === false ||
+      (manifest.audit_flags ?? []).includes("selection_biased_metric_rerun"));
+  const safetyFailed = manifest != null && manifest.safety_gate_passed === false;
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1
-          className="text-[26px] font-semibold tracking-[-0.03em]"
-          style={{ color: "var(--text-primary)" }}
-        >
-          Portable receipt vault and sample traces
-        </h1>
-        <p className="text-ui-base mt-1 max-w-[64ch]" style={{ color: "var(--text-secondary)" }}>
-          Audit cryptographic SHA-256 hashes, re-score runs offline with metric-coverage diffs, re-run failed items only, and inspect reasoning traces.
-        </p>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1
+            className="text-[26px] font-semibold tracking-[-0.03em]"
+            style={{ color: "var(--text-primary)" }}
+          >
+            Receipt Diagnose &amp; Clinician Review
+          </h1>
+          <p className="text-ui-base mt-1 max-w-[66ch]" style={{ color: "var(--text-secondary)" }}>
+            Audit cryptographic receipts, triage failures with keyboard shortcuts, and grade clinician calibration in real time.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Select receipt"
+            value={selectedId}
+            onChange={(e) => {
+              setSelectedId(e.target.value);
+              setOffset(0);
+            }}
+            className="input-control font-mono-num px-3 py-2 text-[13px]"
+          >
+            {receipts.map((r) => (
+              <option key={r.dir_name} value={r.dir_name}>
+                {r.dir_name} ({r.model_id})
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={!selectedId}
+            onClick={() => void handleVerify()}
+            className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-2 font-semibold hover:opacity-90"
+            style={{ borderColor: "var(--accent-emerald)", color: "var(--accent-emerald)" }}
+          >
+            <ShieldCheck className="h-4 w-4" /> Verify Receipt
+          </button>
+          <button
+            type="button"
+            disabled={!selectedId}
+            onClick={() => setRescoreDrawerOpen(true)}
+            className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-3 py-2 font-semibold hover:opacity-90"
+            style={{ borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
+          >
+            Offline Re-Score
+          </button>
+          <button
+            type="button"
+            disabled={!selectedId || rerunning}
+            onClick={() => void handleRerunFailed()}
+            className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-2 font-semibold hover:opacity-90 disabled:opacity-40"
+            style={{ borderColor: "var(--accent-cyan)", color: "var(--accent-cyan)" }}
+          >
+            <RefreshCw className="h-4 w-4" />
+            {rerunning ? "Re-running..." : "Re-run failed only"}
+          </button>
+        </div>
       </div>
 
       {error && <ErrorBanner error={error} />}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        <Card
-          title="Recorded receipts"
-          subtitle="Select a run directory to inspect"
-          padding="none"
-          className="lg:col-span-4"
+      {isNonReportable && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-md border p-4 text-[13px]"
+          style={{
+            borderColor: "var(--accent-rose)",
+            backgroundColor: "rgba(244, 63, 94, 0.08)",
+            color: "var(--accent-rose)",
+          }}
         >
-          {loading ? (
-            <LoadingSkeleton variant="row" lines={5} />
-          ) : receipts.length === 0 ? (
-            <EmptyState
-              icon={<ShieldCheck className="h-7 w-7" />}
-              title="Receipt vault is empty"
-              description="Completed runs appear here automatically as verifiable SHA-256 bundles."
-            />
-          ) : (
-            <div
-              className="max-h-[42rem] divide-y overflow-y-auto"
-              style={{ borderColor: "var(--border-subtle)" }}
-            >
-              {receipts.map((r) => {
-                const active = r.dir_name === selectedId;
-                return (
-                  <button
-                    key={r.dir_name}
-                    type="button"
-                    onClick={() => setSelectedId(r.dir_name)}
-                    className="telemetry-transition relative block w-full cursor-pointer px-5 py-3.5 text-left hover:bg-[var(--bg-elevated)]"
-                    style={{
-                      backgroundColor: active ? "var(--bg-elevated)" : "transparent",
-                    }}
-                  >
-                    {active && (
-                      <span
-                        className="absolute inset-y-0 left-0 w-[2px]"
-                        style={{ backgroundColor: "var(--accent-cyan)" }}
-                      />
-                    )}
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-ui-base truncate font-semibold">{r.task_name}</span>
-                      <span
-                        className="font-mono-num text-ui-sm shrink-0"
-                        style={{ color: "var(--accent-cyan)" }}
-                      >
-                        {r.model_id}
-                      </span>
-                    </div>
-                    <div
-                      className="text-ui-sm mt-1 flex items-center justify-between"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      <span>{formatDateTime(r.created_at_utc)}</span>
-                      <span className="font-mono-num">{formatUsd(r.total_cost_usd)}</span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </Card>
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <p className="font-semibold">Non-reportable receipt (selection_biased_metric_rerun)</p>
+            <p style={{ color: "var(--text-secondary)" }}>
+              Metric-mode reruns introduce selection bias and are excluded from reportable comparison summaries by default.
+            </p>
+          </div>
+        </div>
+      )}
 
-        <div className="space-y-6 lg:col-span-8">
-          {detail && (
-            <>
-              {detail.manifest.safety_gate_passed === false && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-3 rounded-md border p-4 text-ui-sm"
-                  style={{
-                    borderColor: "var(--accent-rose)",
-                    backgroundColor: "var(--accent-rose-soft)",
-                  }}
-                >
-                  <ShieldX
-                    className="mt-0.5 h-4 w-4 shrink-0"
-                    style={{ color: "var(--accent-rose)" }}
-                  />
-                  <div>
-                    <p className="font-semibold" style={{ color: "var(--accent-rose)" }}>
-                      Clinical Safety Gate Failed ({detail.manifest.critical_harm_count ?? 0} critical harm failure(s))
-                    </p>
-                    <p style={{ color: "var(--text-secondary)" }}>
-                      Exceeded max_critical_harm_failures ({detail.manifest.max_critical_harm_failures ?? 0}). Inspect Critical Harm samples before clinical use.
-                    </p>
-                  </div>
-                </div>
-              )}
-              <Card
-                title={`${detail.manifest.task_name} (${detail.manifest.model_id})`}
-                subtitle={`Run ID: ${detail.manifest.run_id} | SHA-256: ${shortHash(detail.manifest.manifest_sha256)}`}
-                padding="none"
-                actions={
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={rescoring}
-                      onClick={() => void handleOfflineRescore()}
-                      className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 font-medium hover:bg-[var(--bg-elevated)] disabled:opacity-50"
-                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
-                    >
-                      <RefreshCw className="h-4 w-4" /> Offline re-score
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleVerify()}
-                      className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3.5 py-1.5 font-semibold hover:opacity-90"
-                      style={{
-                        backgroundColor: "var(--accent-emerald)",
-                        color: "var(--text-inverse)",
-                      }}
-                    >
-                      <ShieldCheck className="h-4 w-4" /> Verify SHA-256
-                    </button>
-                  </div>
-                }
-              >
-                <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                  {verifyResult && (
-                    <div
-                      className="text-ui-sm flex items-start gap-2.5 px-5 py-3.5"
-                      style={{
-                        backgroundColor: verifyResult.valid
-                          ? "var(--accent-emerald-soft)"
-                          : "var(--accent-rose-soft)",
-                        color: verifyResult.valid
-                          ? "var(--accent-emerald)"
-                          : "var(--accent-rose)",
-                      }}
-                    >
-                      {verifyResult.valid ? (
-                        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
-                      ) : (
-                        <ShieldX className="mt-0.5 h-4 w-4 shrink-0" />
-                      )}
-                      <div>
-                        <div className="font-semibold">
-                          {verifyResult.valid
-                            ? "Cryptographic integrity verified (tamper-free and secret-free)"
-                            : "Integrity audit failed"}
-                        </div>
-                        {verifyResult.errors.map((err, i) => (
-                          <div key={i} className="mt-0.5">
-                            {err}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+      {safetyFailed && manifest && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-md border p-4 text-[13px]"
+          style={{
+            borderColor: "var(--accent-rose)",
+            backgroundColor: "rgba(244, 63, 94, 0.12)",
+            color: "var(--accent-rose)",
+          }}
+        >
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <p className="font-semibold">
+              Clinical Safety Gate Failed ({manifest.critical_harm_count ?? 0} critical harm failure(s))
+            </p>
+            <p style={{ color: "var(--text-secondary)" }}>
+              Max allowed critical harm failures: {manifest.max_critical_harm_failures ?? 0}.
+            </p>
+          </div>
+        </div>
+      )}
 
-                  <div className="flex flex-wrap gap-x-6 gap-y-2 px-5 py-4">
-                    {Object.entries(detail.manifest.metrics).map(([k, m]) => (
-                      <MetricPill
-                        key={k}
-                        label={k}
-                        value={m.value}
-                        stderr={m.stderr}
-                        unresolved={m.unresolved}
-                      />
-                    ))}
-                  </div>
-
-                  {/* Offline Re-Score & Re-Run Failed Controls */}
-                  <div className="space-y-3 px-5 py-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex flex-wrap items-center gap-3">
-                        <span className="text-ui-sm font-medium" style={{ color: "var(--text-secondary)" }}>
-                          Re-score filters:
-                        </span>
-                        {filterOptions.map((fname) => (
-                          <label
-                            key={fname}
-                            className="text-ui-sm inline-flex cursor-pointer items-center gap-1.5"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={rescoreFilters.includes(fname)}
-                              onChange={() => toggleRescoreFilter(fname)}
-                              className="h-4 w-4 accent-[var(--accent-cyan)]"
-                            />
-                            <span
-                              className="font-mono-num"
-                              style={{
-                                color:
-                                  fname === "clinical_normalize"
-                                    ? "var(--accent-cyan)"
-                                    : "var(--text-primary)",
-                              }}
-                            >
-                              {fname}
-                            </span>
-                          </label>
-                        ))}
-                      </div>
-
-                      <input
-                        value={rescoreJudgeModel}
-                        onChange={(e) => setRescoreJudgeModel(e.target.value)}
-                        placeholder="Optional judge (e.g. mock)"
-                        className="input-control font-mono-num px-3 py-1.5"
-                      />
-                    </div>
-
-                    <div
-                      className="flex flex-wrap items-center justify-between gap-3 border-t pt-3"
-                      style={{ borderColor: "var(--border-subtle)" }}
-                    >
-                      <div className="flex items-center gap-3">
-                        <span className="text-ui-sm font-medium" style={{ color: "var(--text-secondary)" }}>
-                          Failed item mode
-                        </span>
-                        <div
-                          role="radiogroup"
-                          aria-label="Failed item mode"
-                          className="inline-flex divide-x overflow-hidden rounded-md border"
-                          style={{ borderColor: "var(--border-subtle)" }}
-                        >
-                          {(["errors", "metric"] as const).map((m) => {
-                            const active = failedMode === m;
-                            return (
-                              <button
-                                key={m}
-                                type="button"
-                                role="radio"
-                                aria-checked={active}
-                                onClick={() => setFailedMode(m)}
-                                className="telemetry-transition text-ui-sm cursor-pointer px-3 py-1 font-medium"
-                                style={{
-                                  backgroundColor: active
-                                    ? "var(--accent-cyan-soft)"
-                                    : "var(--bg-elevated)",
-                                  color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
-                                }}
-                              >
-                                {m}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-3">
-                        {rerunStatus && (
-                          <span
-                            className="font-mono-num text-ui-sm"
-                            style={{ color: "var(--accent-cyan)" }}
-                          >
-                            {rerunStatus}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          disabled={rerunning}
-                          onClick={() => void handleRerunFailed()}
-                          className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3.5 py-1.5 font-semibold hover:bg-[var(--bg-elevated)] disabled:opacity-50"
-                          style={{
-                            borderColor: "var(--border-subtle)",
-                            color: "var(--accent-cyan)",
-                          }}
-                        >
-                          <RotateCw className="h-4 w-4" /> Re-run failed only
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {(detail.manifest.reportable === false ||
-                    (detail.manifest.audit_flags ?? []).includes("selection_biased_metric_rerun")) && (
-                    <div
-                      role="alert"
-                      className="flex items-start gap-2.5 border-b px-5 py-3 text-ui-sm font-medium"
-                      style={{
-                        borderColor: "var(--border-subtle)",
-                        backgroundColor: "var(--accent-rose-soft)",
-                        color: "var(--accent-rose)",
-                      }}
-                    >
-                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                      <div>
-                        <span className="font-semibold">Non-reportable receipt (selection-biased): </span>
-                        This receipt was produced via a metric-mode failed-item re-run (
-                        {(detail.manifest.audit_flags ?? ["selection_biased_metric_rerun"]).join(", ")}
-                        ) and must not be reported as an unbiased benchmark score.
-                      </div>
-                    </div>
-                  )}
-
-                  {metricDiff && (
-                    <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                      {metricDiff.omitted.length > 0 && (
-                        <div
-                          className="text-ui-sm px-5 py-3 font-medium"
-                          style={{
-                            backgroundColor: "var(--accent-amber-soft)",
-                            color: "var(--accent-amber)",
-                          }}
-                        >
-                          {metricDiff.warning ||
-                            `Omitted source metrics: ${metricDiff.omitted.join(", ")}`}
-                        </div>
-                      )}
-                      <div className="text-ui-sm flex flex-wrap items-center gap-6 px-5 py-3">
-                        <span>
-                          Retained:{" "}
-                          <span className="font-mono-num">
-                            {metricDiff.retained.join(", ") || "none"}
-                          </span>
-                        </span>
-                        <span>
-                          Added:{" "}
-                          <span className="font-mono-num" style={{ color: "var(--accent-emerald)" }}>
-                            {metricDiff.added.join(", ") || "none"}
-                          </span>
-                        </span>
-                        <span>
-                          Omitted:{" "}
-                          <span
-                            className="font-mono-num"
-                            style={{
-                              color:
-                                metricDiff.omitted.length > 0
-                                  ? "var(--accent-amber)"
-                                  : "var(--text-muted)",
-                            }}
-                          >
-                            {metricDiff.omitted.join(", ") || "none"}
-                          </span>
-                        </span>
-                      </div>
-                      {metricDiff.deltas.length > 0 && (
-                        <div className="overflow-x-auto">
-                          <table className="text-ui-sm w-full text-left">
-                            <thead>
-                              <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
-                                <th className="px-5 py-2.5 font-medium" style={{ color: "var(--text-secondary)" }}>
-                                  Metric
-                                </th>
-                                <th className="px-4 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
-                                  Previous
-                                </th>
-                                <th className="px-4 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
-                                  New
-                                </th>
-                                <th className="px-5 py-2.5 text-right font-medium" style={{ color: "var(--text-secondary)" }}>
-                                  Delta
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                              {metricDiff.deltas.map((d) => (
-                                <tr key={d.metric}>
-                                  <td className="font-mono-num px-5 py-2">{d.metric}</td>
-                                  <td className="font-mono-num px-4 py-2 text-right">
-                                    {d.previous_value.toFixed(4)}
-                                  </td>
-                                  <td className="font-mono-num px-4 py-2 text-right">
-                                    {d.new_value.toFixed(4)}
-                                  </td>
-                                  <td
-                                    className="font-mono-num px-5 py-2 text-right font-semibold"
-                                    style={{
-                                      color:
-                                        d.delta > 0
-                                          ? "var(--accent-emerald)"
-                                          : d.delta < 0
-                                            ? "var(--accent-rose)"
-                                            : "var(--text-muted)",
-                                    }}
-                                  >
-                                    {d.delta > 0 ? "+" : ""}
-                                    {d.delta.toFixed(4)}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {detail.manifest.reproduce_command && (
-                    <div
-                      className="flex items-center justify-between gap-3 px-5 py-3"
-                      style={{ backgroundColor: "var(--bg-code)" }}
-                    >
-                      <span className="font-mono-num text-ui-sm truncate">
-                        {detail.manifest.reproduce_command}
-                      </span>
-                      <CopyButton value={detail.manifest.reproduce_command} label="Copy CLI" />
-                    </div>
-                  )}
-                </div>
-              </Card>
-
-              <Card
-                title={`Sample inspector (${samples.length} of ${sampleTotal} matched / ${detail.total_samples} total)`}
-                subtitle="Select any row to inspect raw responses, reasoning traces, and scores"
-                padding="none"
-                actions={
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      aria-label="Filter sample status"
-                      value={sampleStatus}
-                      onChange={(e) =>
-                        setSampleStatus(
-                          e.target.value as "all" | "passed" | "failed" | "truncated"
-                        )
-                      }
-                      className="input-control py-1.5 px-2.5 text-ui-sm"
-                    >
-                      <option value="all">All statuses</option>
-                      <option value="passed">Passed</option>
-                      <option value="failed">Failed</option>
-                      <option value="truncated">Truncated</option>
-                    </select>
-                    <div className="relative">
-                      <Search
-                        className="pointer-events-none absolute left-3 top-2.5 h-4 w-4"
-                        style={{ color: "var(--text-muted)" }}
-                      />
-                      <input
-                        value={query}
-                        onChange={(e) => setQuery(e.target.value)}
-                        placeholder="Filter samples..."
-                        className="input-control py-1.5 pl-9 pr-3"
-                      />
-                    </div>
-                  </div>
-                }
-              >
-                <div
-                  className="space-y-3 border-b px-5 py-3"
-                  style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {TRIAGE_FILTER_OPTIONS.map((opt) => {
-                      const active = triageFilter === opt.id && !selectedTag;
-                      const count = triageSummary?.filter_counts?.[opt.id];
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            setTriageFilter(opt.id);
-                            setSelectedTag(null);
-                          }}
-                          className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-2.5 py-1 font-medium"
-                          style={{
-                            borderColor: active ? "var(--accent-cyan)" : "var(--border-subtle)",
-                            backgroundColor: active ? "var(--bg-selected)" : "var(--bg-surface)",
-                            color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
-                          }}
-                        >
-                          {opt.label}
-                          {count !== undefined ? ` (${count})` : ""}
-                        </button>
-                      );
-                    })}
-                    {Object.entries(tagCounts).map(([tagName, cnt]) => {
-                      const active = triageFilter === "tagged" && selectedTag === tagName;
-                      return (
-                        <button
-                          key={tagName}
-                          type="button"
-                          onClick={() => {
-                            setTriageFilter("tagged");
-                            setSelectedTag(tagName);
-                          }}
-                          className="telemetry-transition text-ui-sm font-mono-num inline-flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 font-medium"
-                          style={{
-                            borderColor: active ? "var(--accent-amber)" : "var(--border-subtle)",
-                            backgroundColor: active ? "var(--bg-selected)" : "var(--bg-surface)",
-                            color: active ? "var(--accent-amber)" : "var(--text-secondary)",
-                          }}
-                        >
-                          <Tag className="h-3.5 w-3.5" />
-                          {tagName} ({cnt})
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        aria-label="BYOT slice task slug"
-                        value={sliceSlug}
-                        onChange={(e) => setSliceSlug(e.target.value)}
-                        placeholder="Optional task slug (e.g. unit-errors)"
-                        className="input-control py-1 px-2.5 text-ui-sm"
-                      />
-                      <button
-                        type="button"
-                        disabled={exportingSlice || sampleTotal === 0}
-                        onClick={() => void handleExportSlice()}
-                        className="telemetry-transition text-ui-sm cursor-pointer rounded-md border px-3 py-1 font-semibold disabled:cursor-not-allowed disabled:opacity-40"
-                        style={{
-                          borderColor: "var(--accent-cyan)",
-                          color: "var(--accent-cyan)",
-                        }}
-                      >
-                        {exportingSlice ? "Exporting..." : "Export slice as BYOT task"}
-                      </button>
-                    </div>
-                    {exportedSlice && (
-                      <div className="text-ui-sm flex flex-wrap items-center gap-3">
-                        <span className="font-mono-num" style={{ color: "var(--accent-emerald)" }}>
-                          Exported {exportedSlice.task_name} ({exportedSlice.num_samples} items)
-                        </span>
-                        <a
-                          href="/tests"
-                          className="font-semibold underline"
-                          style={{ color: "var(--accent-cyan)" }}
-                        >
-                          Open in Tests
-                        </a>
-                        <a
-                          href="/run"
-                          className="font-semibold underline"
-                          style={{ color: "var(--accent-cyan)" }}
-                        >
-                          Launch Run
-                        </a>
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <div className="max-h-96 overflow-y-auto">
-                  <table className="text-ui-sm w-full text-left">
-                    <thead>
-                      <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
-                        <th className="px-5 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
-                          ID
-                        </th>
-                        <th className="px-4 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
-                          Prompt
-                        </th>
-                        <th className="px-4 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
-                          Target
-                        </th>
-                        <th className="px-4 py-3 font-medium" style={{ color: "var(--text-secondary)" }}>
-                          Tags
-                        </th>
-                        <th
-                          className="px-5 py-3 text-right font-medium"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          Response
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                      {samples.map((s) => {
-                        const itemTags = triageBySample[s.sample_id]?.tags ?? [];
-                        return (
-                          <tr
-                            key={s.sample_id}
-                            onClick={() => openSampleDrawer(s)}
-                            className="cursor-pointer hover:bg-[var(--bg-elevated)]"
-                          >
-                            <td className="font-mono-num px-5 py-3">{s.sample_id}</td>
-                            <td className="max-w-xs truncate px-4 py-3">{s.input_text}</td>
-                            <td className="font-mono-num px-4 py-3">{String(s.target)}</td>
-                            <td className="px-4 py-3">
-                              <div className="flex flex-wrap gap-1">
-                                {itemTags.length === 0 ? (
-                                  <span style={{ color: "var(--text-muted)" }}>--</span>
-                                ) : (
-                                  itemTags.map((tg) => (
-                                    <span
-                                      key={tg}
-                                      className="font-mono-num text-ui-sm rounded border px-1.5 py-0.5"
-                                      style={{
-                                        borderColor: "var(--accent-amber)",
-                                        color: "var(--accent-amber)",
-                                      }}
-                                    >
-                                      {tg}
-                                    </span>
-                                  ))
-                                )}
-                              </div>
-                            </td>
-                            <td
-                              className="font-mono-num max-w-xs truncate px-5 py-3 text-right"
-                              style={{ color: "var(--accent-cyan)" }}
-                            >
-                              {s.raw_responses[0]?.text ?? "--"}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                <div
-                  className="flex items-center justify-between border-t px-5 py-2.5 text-ui-sm"
-                  style={{ borderColor: "var(--border-subtle)" }}
-                >
-                  <span className="font-mono-num" style={{ color: "var(--text-secondary)" }}>
-                    {sampleTotal === 0
-                      ? "0 results"
-                      : `Showing ${sampleOffset + 1}-${Math.min(sampleOffset + 50, sampleTotal)} of ${sampleTotal}`}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={sampleOffset === 0}
-                      onClick={() => setSampleOffset((prev) => Math.max(0, prev - 50))}
-                      className="telemetry-transition cursor-pointer rounded-md border px-2.5 py-1 font-medium disabled:cursor-not-allowed disabled:opacity-40"
-                      style={{ borderColor: "var(--border-subtle)" }}
-                    >
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      disabled={sampleOffset + 50 >= sampleTotal}
-                      onClick={() => setSampleOffset((prev) => prev + 50)}
-                      className="telemetry-transition cursor-pointer rounded-md border px-2.5 py-1 font-medium disabled:cursor-not-allowed disabled:opacity-40"
-                      style={{ borderColor: "var(--border-subtle)" }}
-                    >
-                      Next
-                    </button>
-                  </div>
-                </div>
-              </Card>
-            </>
+      {verifyResult && (
+        <div
+          className="flex items-center justify-between rounded-md border px-4 py-3 text-[13px]"
+          style={{
+            borderColor: verifyResult.valid ? "var(--accent-emerald)" : "var(--accent-rose)",
+            color: verifyResult.valid ? "var(--accent-emerald)" : "var(--accent-rose)",
+          }}
+        >
+          <div className="flex items-center gap-2 font-semibold">
+            <StatusBadge status={verifyResult.valid ? "VERIFIED" : "TAMPERED"} />
+            <span>
+              {verifyResult.valid
+                ? "SHA-256 manifest, samples, and secret hygiene verified."
+                : verifyResult.errors.join("; ")}
+            </span>
+          </div>
+          {manifest && (
+            <span className="font-mono-num" style={{ color: "var(--text-muted)" }}>
+              {shortHash(manifest.manifest_sha256)}
+            </span>
           )}
         </div>
+      )}
+
+      {manifest && (
+        <div className="structural-grid grid-cols-2 lg:grid-cols-5">
+          <div className="p-3.5" style={{ backgroundColor: "var(--bg-surface)" }}>
+            <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
+              Model / Task
+            </span>
+            <p className="font-mono-num mt-1 truncate font-semibold">{manifest.model_id}</p>
+            <p className="truncate text-[13px]" style={{ color: "var(--text-secondary)" }}>
+              {manifest.task_name}
+            </p>
+          </div>
+          {Object.entries(manifest.metrics)
+            .slice(0, 3)
+            .map(([mName, mSum]) => (
+              <div key={mName} className="p-3.5" style={{ backgroundColor: "var(--bg-surface)" }}>
+                <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
+                  {mName}
+                </span>
+                <p className="font-mono-num mt-1 text-[18px] font-semibold">
+                  {formatMetric(mSum.value)}
+                </p>
+              </div>
+            ))}
+          <div className="p-3.5" style={{ backgroundColor: "var(--bg-surface)" }}>
+            <span className="text-[13px]" style={{ color: "var(--text-muted)" }}>
+              Cost &amp; Samples
+            </span>
+            <p className="font-mono-num mt-1 text-[18px] font-semibold">
+              {formatUsd(manifest.total_cost_usd)}
+            </p>
+            <p className="font-mono-num text-[13px]" style={{ color: "var(--text-secondary)" }}>
+              {detail?.total_samples ?? 0} samples
+            </p>
+          </div>
+        </div>
+      )}
+
+      <TriageToolbar
+        triageFilter={triageFilter}
+        onChangeTriageFilter={(next) => {
+          setTriageFilter(next);
+          setOffset(0);
+        }}
+        triageSummary={triageSummary}
+        statusFilter={statusFilter}
+        onChangeStatusFilter={(next) => {
+          setStatusFilter(next);
+          setOffset(0);
+        }}
+        searchQuery={searchQuery}
+        onChangeSearchQuery={(next) => {
+          setSearchQuery(next);
+          setOffset(0);
+        }}
+        reviewMode={reviewMode}
+        onToggleReviewMode={() => setReviewMode((v) => !v)}
+        sliceSlug={sliceSlug}
+        onChangeSliceSlug={setSliceSlug}
+        exportingSlice={exportingSlice}
+        onExportSlice={() => void handleExportSlice()}
+        sliceExported={sliceExported}
+        onRunExportedSlice={(taskPath) =>
+          navigate(`/run?task=${encodeURIComponent(taskPath)}`)
+        }
+      />
+
+      {reviewMode && (
+        <ClinicianReviewPanel
+          sampleId={selectedSampleId}
+          currentReview={selectedSampleId ? reviewsBySample[selectedSampleId] : undefined}
+          queue={reviewQueue}
+          onChangeQueue={(next) => {
+            setReviewQueue(next);
+            setOffset(0);
+          }}
+          onSubmitVerdict={(sid, verdict) => void handleSubmitVerdict(sid, verdict)}
+          calibration={calibration}
+          savingReview={savingReview}
+        />
+      )}
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <SampleLedger
+          samples={samples}
+          selectedSampleId={selectedSampleId}
+          onSelectSample={setSelectedSampleId}
+          triageBySample={triageBySample}
+          reviewsBySample={reviewsBySample}
+          total={totalSamples}
+          offset={offset}
+          limit={PAGE_SIZE}
+          onPrevPage={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
+          onNextPage={() => setOffset((o) => o + PAGE_SIZE)}
+        />
+        <SampleInspector
+          sample={activeSample}
+          triage={selectedSampleId ? triageBySample[selectedSampleId] : undefined}
+          onToggleTag={(sid, tag) => void handleToggleTag(sid, tag)}
+          onSaveNote={(sid, note) => void handleSaveNote(sid, note)}
+          savingTriage={savingTriage}
+        />
       </div>
 
       <SlideDrawer
-        open={drawerSample !== null}
-        onClose={() => setDrawerSample(null)}
-        title={`Sample ${drawerSample?.sample_id ?? ""}`}
-        subtitle="Raw response, reasoning trace, and per-filter scores"
+        open={rescoreDrawerOpen}
+        onClose={() => setRescoreDrawerOpen(false)}
+        title="Offline Receipt Re-Score"
       >
-        {drawerSample && (
-          <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-            <div className="space-y-3 p-5">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-ui-base font-semibold">Failure triage & reviewer notes</p>
-                {savingTriage && (
-                  <span className="text-ui-sm" style={{ color: "var(--text-muted)" }}>
-                    Saving...
-                  </span>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {BUILTIN_TRIAGE_TAGS.map((tg) => {
-                  const active = (triageBySample[drawerSample.sample_id]?.tags ?? []).includes(tg);
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <p className="text-ui-sm font-semibold">Select filter presets</p>
+            <div className="flex flex-wrap gap-2">
+              {(availableFilters.length > 0 ? availableFilters : ["clinical_normalize"]).map(
+                (flt) => {
+                  const checked = rescoreFilters.includes(flt);
                   return (
                     <button
-                      key={tg}
+                      key={flt}
                       type="button"
-                      disabled={savingTriage}
-                      onClick={() => void handleToggleTag(drawerSample.sample_id, tg)}
-                      className="telemetry-transition text-ui-sm font-mono-num cursor-pointer rounded-md border px-2.5 py-1 font-medium disabled:opacity-50"
+                      onClick={() =>
+                        setRescoreFilters((prev) =>
+                          prev.includes(flt) ? prev.filter((x) => x !== flt) : [...prev, flt]
+                        )
+                      }
+                      className="font-mono-num cursor-pointer rounded border px-2.5 py-1 text-[13px]"
                       style={{
-                        borderColor: active ? "var(--accent-amber)" : "var(--border-subtle)",
-                        backgroundColor: active ? "var(--bg-selected)" : "var(--bg-surface)",
-                        color: active ? "var(--accent-amber)" : "var(--text-secondary)",
+                        borderColor: checked ? "var(--accent-cyan)" : "var(--border-subtle)",
+                        color: checked ? "var(--accent-cyan)" : "var(--text-secondary)",
                       }}
                     >
-                      {tg}
+                      {flt}
                     </button>
                   );
-                })}
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  aria-label="Reviewer note"
-                  value={noteInput}
-                  onChange={(e) => setNoteInput(e.target.value)}
-                  placeholder="Add concise reviewer note..."
-                  className="input-control flex-1 py-1.5 px-3 text-ui-sm"
-                />
-                <button
-                  type="button"
-                  disabled={savingTriage}
-                  onClick={() => void handleSaveNote(drawerSample.sample_id)}
-                  className="telemetry-transition text-ui-sm cursor-pointer rounded-md px-3 py-1.5 font-semibold disabled:opacity-50"
-                  style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
-                >
-                  Save note
-                </button>
-              </div>
+                }
+              )}
             </div>
-            <CodeBlock
-              code={drawerSample.input_text || "(empty)"}
-              title="Input prompt"
-              flush
-            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleOfflineRescore()}
+            className="telemetry-transition text-ui-base cursor-pointer rounded-md px-4 py-2 font-semibold"
+            style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
+          >
+            Run offline re-score
+          </button>
+
+          {rescoreResult && (
+            <Card title={`Rescored: ${rescoreResult.path}`} padding="none">
               <CodeBlock
-                code={String(drawerSample.target)}
-                title="Reference target"
+                code={JSON.stringify(rescoreResult.manifest.metrics, null, 2)}
+                title="Updated metrics"
                 flush
               />
-              {Boolean(drawerSample.metadata?.critical_harm) && (
-                <div
-                  className="space-y-1 p-4 text-ui-sm"
-                  style={{ backgroundColor: "var(--accent-rose-soft)" }}
-                >
-                  <p className="font-semibold" style={{ color: "var(--accent-rose)" }}>
-                    Critical Harm Flagged ({String(drawerSample.metadata?.harm_severity ?? "critical")})
-                  </p>
-                  {Boolean(drawerSample.metadata?.harm_reason) && (
-                    <p style={{ color: "var(--text-primary)" }}>
-                      {String(drawerSample.metadata?.harm_reason)}
-                    </p>
-                  )}
-                </div>
-              )}
-              {Array.isArray(drawerSample.metadata?.judge_verdicts) &&
-                drawerSample.metadata.judge_verdicts.length > 0 && (
-                  <div className="space-y-3 p-5">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-ui-base font-semibold">
-                        Per-judge verdicts ({drawerSample.metadata.judge_verdicts.length})
-                      </p>
-                      {Boolean(drawerSample.metadata.needs_human_review) && (
-                        <StatusBadge status="WARNING" />
-                      )}
-                    </div>
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                      {(drawerSample.metadata.judge_verdicts as Array<Record<string, unknown>>).map(
-                        (jv, jIdx) => (
-                          <div
-                            key={jIdx}
-                            className="space-y-1.5 rounded-md border p-3 text-ui-sm"
-                            style={{
-                              borderColor: "var(--border-subtle)",
-                              backgroundColor: "var(--bg-elevated)",
-                            }}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono-num font-semibold">
-                                {String(jv.judge_model_id ?? `Judge ${jIdx + 1}`)}
-                              </span>
-                              <span
-                                className="font-mono-num font-semibold"
-                                style={{
-                                  color:
-                                    Number(jv.score ?? 0) >= 0.5
-                                      ? "var(--accent-emerald)"
-                                      : "var(--accent-rose)",
-                                }}
-                              >
-                                {Number(jv.score ?? 0).toFixed(2)}
-                              </span>
-                            </div>
-                            <p style={{ color: "var(--text-secondary)" }}>
-                              {String(jv.rationale ?? "")}
-                            </p>
-                          </div>
-                        )
-                      )}
-                    </div>
-                  </div>
-                )}
-            {drawerSample.raw_responses.map((resp, idx) => (
-              <div key={idx} className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
-                <div
-                  className="text-ui-sm flex items-center justify-between px-4 py-2.5"
-                  style={{ backgroundColor: "var(--bg-elevated)" }}
-                >
-                  <span className="font-semibold">Response #{idx + 1}</span>
-                  <div className="flex items-center gap-3">
-                    {resp.thinking_truncated && <StatusBadge status="WARNING" />}
-                    <span className="font-mono-num" style={{ color: "var(--text-secondary)" }}>
-                      {resp.model_id} · {resp.latency_ms.toFixed(0)} ms
-                    </span>
-                  </div>
-                </div>
-                {resp.reasoning_trace && (
-                  <CodeBlock
-                    code={resp.reasoning_trace}
-                    title="Reasoning trace"
-                    flush
-                  />
-                )}
-                <CodeBlock
-                  code={resp.text ?? "(null)"}
-                  title="Model output"
-                  flush
-                />
-              </div>
-            ))}
-            <CodeBlock
-              code={JSON.stringify(drawerSample.metrics, null, 2)}
-              language="json"
-              title="Per-filter metric scores"
-              flush
-            />
-          </div>
-        )}
+            </Card>
+          )}
+        </div>
       </SlideDrawer>
     </div>
   );

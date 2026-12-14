@@ -754,6 +754,17 @@ class ReceiptSamplesResponse(BaseModel):
     samples: list[dict[str, Any]]
     triage_by_sample: dict[str, SampleTriageItem] = Field(default_factory=dict)
     tag_counts: dict[str, int] = Field(default_factory=dict)
+    reviews_by_sample: dict[str, ClinicianReviewItem] = Field(default_factory=dict)
+
+
+class ClinicianReviewItem(BaseModel):
+    """Persistent clinician verdict & note for a single sample."""
+
+    receipt_id: str
+    sample_id: str
+    human_verdict: Literal["pass", "fail", "critical_harm"]
+    human_note: str = ""
+    graded_at: str
 
 
 class SampleTriageItem(BaseModel):
@@ -1245,3 +1256,164 @@ class GateResponse(BaseModel):
     checks: list[GateCheckSchema] = Field(default_factory=list)
     summary: dict[str, Any] = Field(default_factory=dict)
     cli_command: str = ""
+
+
+# ---------------------------------------------------------------------------
+# UX Phase 1: Workspace Overview, Dataset Health & Clinician Calibration
+# ---------------------------------------------------------------------------
+
+
+class ActiveRunItem(BaseModel):
+    """Active or resumable run entry for Workspace Mission Control."""
+
+    run_id: str
+    task_name: str
+    model_id: str
+    status: str
+    total_samples: int
+    completed_samples: int
+    spent_usd: float
+    max_cost_usd: float
+    output_dir: str
+    updated_at_utc: str
+
+
+class SafetyFailureItem(BaseModel):
+    """Receipt that failed the clinical safety gate."""
+
+    receipt_id: str
+    run_id: str
+    model_id: str
+    task_name: str
+    critical_harm_count: int
+    created_at_utc: str
+
+
+class PendingHumanReviewItem(BaseModel):
+    """Receipt with unresolved judge splits or critical harm requiring clinician review."""
+
+    receipt_id: str
+    task_name: str
+    model_id: str
+    split_count: int
+    critical_harm_count: int
+    graded_count: int
+    total_samples: int
+
+
+class RunGroupSummary(BaseModel):
+    """Auto-grouped cluster of receipts by ablation_group_id, paper, or task."""
+
+    group_key: str
+    group_type: str
+    label: str
+    receipt_ids: list[str] = Field(default_factory=list)
+    latest_created_at_utc: str
+    best_score: float | None = None
+    primary_metric: str | None = None
+    has_safety_failure: bool = False
+    has_unreportable: bool = False
+
+
+class WorkspaceOverviewResponse(BaseModel):
+    """Workspace Mission Control overview payload."""
+
+    active_and_resumable_runs: list[ActiveRunItem] = Field(default_factory=list)
+    spend_7d_usd: float = 0.0
+    total_runs_7d: int = 0
+    safety_gate_failures: list[SafetyFailureItem] = Field(default_factory=list)
+    pending_human_reviews: list[PendingHumanReviewItem] = Field(default_factory=list)
+    run_groups: list[RunGroupSummary] = Field(default_factory=list)
+
+
+class PromptLengthStatsSchema(BaseModel):
+    """Prompt token-length summary."""
+
+    min_tokens: int = 0
+    median_tokens: int = 0
+    p95_tokens: int = 0
+    max_tokens: int = 0
+
+
+class ClusterHealthSummarySchema(BaseModel):
+    """Detected cluster structure summary."""
+
+    detected_cluster_field: str | None = None
+    n_clusters: int = 0
+    clustered: bool = False
+
+
+class TaskHealthResponse(BaseModel):
+    """Pre-flight dataset health diagnostics response."""
+
+    task_id: str
+    total_samples: int
+    duplicate_prompt_count: int = 0
+    duplicate_sample_ids: list[str] = Field(default_factory=list)
+    empty_reference_count: int = 0
+    empty_prompt_count: int = 0
+    prompt_length_stats: PromptLengthStatsSchema = Field(default_factory=PromptLengthStatsSchema)
+    context_limit_warning: bool = False
+    choice_balance: dict[str, float] = Field(default_factory=dict)
+    choice_imbalance_warning: bool = False
+    cluster_summary: ClusterHealthSummarySchema = Field(default_factory=ClusterHealthSummarySchema)
+    unit_bearing_reference_count: int = 0
+    recommend_clinical_normalize: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ColumnInspectResponse(BaseModel):
+    """Auto-detected CSV/JSONL column mappings and 5-row preview."""
+
+    filename: str
+    headers: list[str] = Field(default_factory=list)
+    prompt_col: str | None = None
+    reference_col: str | None = None
+    choices_col: str | None = None
+    cluster_id_col: str | None = None
+    category_col: str | None = None
+    preview_rows: list[dict[str, Any]] = Field(default_factory=list)
+    total_previewed: int = 0
+
+
+class ClinicianReviewRequest(BaseModel):
+    """Request to upsert or clear a clinician verdict for a sample."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    human_verdict: Literal["pass", "fail", "critical_harm"] | None = None
+    human_note: str = ""
+
+
+class ReceiptCalibrationResponse(BaseModel):
+    """Live clinician-vs-judge calibration & Rogan-Gladen bias-corrected accuracy."""
+
+    receipt_id: str
+    graded_count: int = 0
+    split_count: int = 0
+    total_samples: int = 0
+    human_critical_harm_count: int = 0
+    cohens_kappa: float | None = None
+    gwets_ac1: float | None = None
+    krippendorffs_alpha: float | None = None
+    raw_agreement: float | None = None
+    tp: int = 0
+    fp: int = 0
+    tn: int = 0
+    fn: int = 0
+    sensitivity: float | None = None
+    sensitivity_ci: tuple[float, float] | None = None
+    specificity: float | None = None
+    specificity_ci: tuple[float, float] | None = None
+    rogan_gladen_accuracy: float | None = None
+    rogan_gladen_ci: tuple[float, float] | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ClinicianReviewResponse(BaseModel):
+    """Response after saving/clearing a clinician verdict with updated live calibration."""
+
+    receipt_id: str
+    sample_id: str
+    review: ClinicianReviewItem | None = None
+    calibration: ReceiptCalibrationResponse

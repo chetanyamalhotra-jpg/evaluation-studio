@@ -379,6 +379,7 @@ def create_app(
     _mount_optional_router(app, "eval_studio.web.routes_runs")
     _mount_optional_router(app, "eval_studio.web.routes_receipts")
     _mount_optional_router(app, "eval_studio.web.routes_exports")
+    _mount_optional_router(app, "eval_studio.web.routes_workspace")
 
     @app.api_route(
         "/{full_path:path}",

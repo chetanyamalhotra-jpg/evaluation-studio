@@ -12,13 +12,16 @@ import threading
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from eval_studio.cache.fingerprint import resolve_cache_dir
 from eval_studio.gateway.secrets import redact_secrets
 
-TRIAGE_SCHEMA_VERSION = 1
+TRIAGE_SCHEMA_VERSION = 2
+
+ClinicianVerdict = Literal["pass", "fail", "critical_harm"]
 
 BUILTIN_TRIAGE_TAGS: tuple[str, ...] = (
     "hallucination",
@@ -63,6 +66,16 @@ class SampleTriageRecord(BaseModel):
     tags: list[str] = Field(default_factory=list)
     note: str = ""
     updated_at_utc: str
+
+
+class ClinicianReviewRecord(BaseModel):
+    """Persistent clinician review verdict for `(receipt_id, sample_id)`."""
+
+    receipt_id: str
+    sample_id: str
+    human_verdict: ClinicianVerdict
+    human_note: str = ""
+    graded_at: str
 
 
 class TriageStore:
@@ -124,6 +137,24 @@ class TriageStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_sample_triage_receipt
                 ON sample_triage (receipt_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS clinician_reviews (
+                    receipt_id TEXT NOT NULL,
+                    sample_id TEXT NOT NULL,
+                    human_verdict TEXT NOT NULL,
+                    human_note TEXT NOT NULL DEFAULT '',
+                    graded_at TEXT NOT NULL,
+                    PRIMARY KEY (receipt_id, sample_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_clinician_reviews_receipt
+                ON clinician_reviews (receipt_id)
                 """
             )
             if current_ver < TRIAGE_SCHEMA_VERSION:
@@ -261,3 +292,96 @@ class TriageStore:
                 ]
             )
         return redact_secrets(buf.getvalue())
+
+    @staticmethod
+    def _row_to_review(row: sqlite3.Row) -> ClinicianReviewRecord:
+        verdict_raw = str(row["human_verdict"])
+        verdict: ClinicianVerdict = (
+            verdict_raw  # type: ignore[assignment]
+            if verdict_raw in ("pass", "fail", "critical_harm")
+            else "fail"
+        )
+        return ClinicianReviewRecord(
+            receipt_id=str(row["receipt_id"]),
+            sample_id=str(row["sample_id"]),
+            human_verdict=verdict,
+            human_note=str(row["human_note"] or ""),
+            graded_at=str(row["graded_at"]),
+        )
+
+    def set_clinician_review(
+        self,
+        receipt_id: str,
+        sample_id: str,
+        *,
+        human_verdict: ClinicianVerdict | None,
+        human_note: str = "",
+    ) -> ClinicianReviewRecord | None:
+        """Upsert or delete (when human_verdict is None) a clinician verdict."""
+        rid = receipt_id.strip()
+        sid = sample_id.strip()
+        if not rid or not sid:
+            raise ValueError("receipt_id and sample_id must be non-empty.")
+
+        if human_verdict is None:
+            self.delete_clinician_review(rid, sid)
+            return None
+
+        if human_verdict not in ("pass", "fail", "critical_harm"):
+            raise ValueError(
+                f"Invalid human_verdict '{human_verdict}'. "
+                "Expected 'pass', 'fail', or 'critical_harm'."
+            )
+
+        redacted_note = redact_secrets(human_note.strip()) if human_note.strip() else ""
+        now = _utc_now()
+        with self._lock, contextlib.closing(self._connect()) as conn, self._write_tx(conn):
+            conn.execute(
+                """
+                INSERT INTO clinician_reviews (
+                    receipt_id, sample_id, human_verdict, human_note, graded_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(receipt_id, sample_id) DO UPDATE SET
+                    human_verdict = excluded.human_verdict,
+                    human_note = excluded.human_note,
+                    graded_at = excluded.graded_at
+                """,
+                (rid, sid, human_verdict, redacted_note, now),
+            )
+        return ClinicianReviewRecord(
+            receipt_id=rid,
+            sample_id=sid,
+            human_verdict=human_verdict,
+            human_note=redacted_note,
+            graded_at=now,
+        )
+
+    def delete_clinician_review(self, receipt_id: str, sample_id: str) -> None:
+        """Delete a persisted clinician review verdict."""
+        rid = receipt_id.strip()
+        sid = sample_id.strip()
+        if not rid or not sid:
+            return None
+        with self._lock, contextlib.closing(self._connect()) as conn, self._write_tx(conn):
+            conn.execute(
+                "DELETE FROM clinician_reviews WHERE receipt_id = ? AND sample_id = ?",
+                (rid, sid),
+            )
+        return None
+
+    def get_clinician_reviews(self, receipt_id: str) -> dict[str, ClinicianReviewRecord]:
+        """Batch-load clinician reviews for a receipt keyed by sample_id."""
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM clinician_reviews WHERE receipt_id = ? ORDER BY sample_id ASC",
+                (receipt_id.strip(),),
+            ).fetchall()
+        return {str(r["sample_id"]): self._row_to_review(r) for r in rows}
+
+    def get_all_clinician_review_counts(self) -> dict[str, int]:
+        """Return total graded clinician review counts grouped by receipt_id."""
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT receipt_id, COUNT(*) AS cnt FROM clinician_reviews GROUP BY receipt_id"
+            ).fetchall()
+        return {str(r["receipt_id"]): int(r["cnt"]) for r in rows}

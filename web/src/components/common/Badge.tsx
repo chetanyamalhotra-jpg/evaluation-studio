@@ -59,7 +59,7 @@ export function Badge({
     >
       {dot && (
         <span
-          className="h-1.5 w-1.5 shrink-0 rounded-full"
+          className="h-1.5 w-1.5 shrink-0 rounded-sm"
           style={{ backgroundColor: tokens.dot }}
         />
       )}

@@ -943,6 +943,7 @@ export interface ReceiptSamplesResponse {
   samples: ScoredSample[];
   triage_by_sample?: Record<string, SampleTriageItem>;
   tag_counts?: Record<string, number>;
+  reviews_by_sample?: Record<string, ClinicianReviewItem>;
 }
 
 export interface VerifyReceiptResponse {
@@ -1331,4 +1332,139 @@ export interface GateResponse {
   checks: GateCheck[];
   summary: Record<string, unknown>;
   cli_command: string;
+}
+
+export type ClinicianVerdict = "pass" | "fail" | "critical_harm";
+
+export interface ClinicianReviewItem {
+  receipt_id: string;
+  sample_id: string;
+  human_verdict: ClinicianVerdict;
+  human_note: string;
+  graded_at: string;
+}
+
+export interface ReceiptCalibrationResponse {
+  receipt_id: string;
+  graded_count: number;
+  split_count: number;
+  total_samples: number;
+  human_critical_harm_count: number;
+  cohens_kappa: number | null;
+  gwets_ac1: number | null;
+  krippendorffs_alpha: number | null;
+  raw_agreement: number | null;
+  tp: number;
+  fp: number;
+  tn: number;
+  fn: number;
+  sensitivity: number | null;
+  sensitivity_ci: [number, number] | null;
+  specificity: number | null;
+  specificity_ci: [number, number] | null;
+  rogan_gladen_accuracy: number | null;
+  rogan_gladen_ci: [number, number] | null;
+  warnings: string[];
+}
+
+export interface ClinicianReviewResponse {
+  receipt_id: string;
+  sample_id: string;
+  review: ClinicianReviewItem | null;
+  calibration: ReceiptCalibrationResponse;
+}
+
+export interface ActiveRunItem {
+  run_id: string;
+  task_name: string;
+  model_id: string;
+  status: string;
+  total_samples: number;
+  completed_samples: number;
+  spent_usd: number;
+  max_cost_usd: number;
+  output_dir: string;
+  updated_at_utc: string;
+}
+
+export interface SafetyFailureItem {
+  receipt_id: string;
+  run_id: string;
+  model_id: string;
+  task_name: string;
+  critical_harm_count: number;
+  created_at_utc: string;
+}
+
+export interface PendingHumanReviewItem {
+  receipt_id: string;
+  task_name: string;
+  model_id: string;
+  split_count: number;
+  critical_harm_count: number;
+  graded_count: number;
+  total_samples: number;
+}
+
+export interface RunGroupSummary {
+  group_key: string;
+  group_type: string;
+  label: string;
+  receipt_ids: string[];
+  latest_created_at_utc: string;
+  best_score: number | null;
+  primary_metric: string | null;
+  has_safety_failure: boolean;
+  has_unreportable: boolean;
+}
+
+export interface WorkspaceOverviewResponse {
+  active_and_resumable_runs: ActiveRunItem[];
+  spend_7d_usd: number;
+  total_runs_7d: number;
+  safety_gate_failures: SafetyFailureItem[];
+  pending_human_reviews: PendingHumanReviewItem[];
+  run_groups: RunGroupSummary[];
+}
+
+export interface PromptLengthStats {
+  min_tokens: number;
+  median_tokens: number;
+  p95_tokens: number;
+  max_tokens: number;
+}
+
+export interface ClusterHealthSummary {
+  detected_cluster_field: string | null;
+  n_clusters: number;
+  clustered: boolean;
+}
+
+export interface TaskHealthResponse {
+  task_id: string;
+  total_samples: number;
+  duplicate_prompt_count: number;
+  duplicate_sample_ids: string[];
+  empty_reference_count: number;
+  empty_prompt_count: number;
+  prompt_length_stats: PromptLengthStats;
+  context_limit_warning: boolean;
+  choice_balance: Record<string, number>;
+  choice_imbalance_warning: boolean;
+  cluster_summary: ClusterHealthSummary;
+  unit_bearing_reference_count: number;
+  recommend_clinical_normalize: boolean;
+  warnings: string[];
+}
+
+export interface ColumnInspectResponse {
+  filename: string;
+  headers: string[];
+  prompt_col: string | null;
+  reference_col: string | null;
+  choices_col: string | null;
+  cluster_id_col: string | null;
+  category_col: string | null;
+  preview_rows: Record<string, unknown>[];
+  total_previewed: number;
 }

@@ -65,7 +65,18 @@ jobs:
           if violations:
               print("Design invariant violations found:\n" + "\n".join(violations))
               sys.exit(1)
-          print(f"Design invariants clean across {len(targets)} files.")
+          blur_hits = []
+          for p in pathlib.Path("web/src").rglob("*.tsx"):
+              text = p.read_text(encoding="utf-8")
+              if "backdrop-blur-" in text:
+                  blur_hits.append(str(p))
+          if blur_hits:
+              print("Ad-hoc backdrop-blur- found in TSX files:\n" + "\n".join(blur_hits))
+              sys.exit(1)
+          css_text = pathlib.Path("web/src/styles/index.css").read_text(encoding="utf-8")
+          assert ".surface-solid" in css_text, "Missing .surface-solid fallback in index.css"
+          assert "prefers-reduced-transparency" in css_text, "Missing reduced-transparency fallback"
+          print(f"Design & glass-budget invariants clean across {len(targets)} files.")
           EOF
       - name: TypeScript check
         run: npm run typecheck

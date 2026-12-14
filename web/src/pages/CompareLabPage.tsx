@@ -1,6 +1,7 @@
 import { AlertTriangle, BarChart3, CheckCircle2, Download, ShieldCheck, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
+import { useSafeQueryParams } from "../hooks/useSafeNav";
 import {
   CategoryBreakdownTable,
   GroupedBarErrorChart,
@@ -82,6 +83,7 @@ export function CompareLabPage() {
   const [gateMaxHarm, setGateMaxHarm] = useState("0");
   const [gateMaxCost, setGateMaxCost] = useState("");
   const [gateAllowUnreportable, setGateAllowUnreportable] = useState(false);
+  const { params, setQueryParams } = useSafeQueryParams();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -89,6 +91,24 @@ export function CompareLabPage() {
       .listReceipts(controller.signal)
       .then((res) => {
         setReceipts(res.receipts);
+        const urlRuns = (params.get("runs") ?? "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const urlBase = params.get("baseline") ?? "";
+        const urlCluster = params.get("cluster");
+        const urlView = params.get("view");
+        if (urlCluster === "iid" || urlCluster === "cluster" || urlCluster === "auto") {
+          setBootstrapMode(urlCluster);
+        }
+        if (urlView === "ablation") {
+          setLabMode("ablation");
+        }
+        if (urlRuns.length > 0) {
+          setSelectedIds(urlRuns);
+          setBaselineId(urlBase && urlRuns.includes(urlBase) ? urlBase : urlRuns[0] ?? "");
+          return;
+        }
         const reportableList = res.receipts.filter((r) => r.reportable !== false);
         if (reportableList.length >= 2) {
           const initial = reportableList.slice(0, 2).map((r) => r.dir_name);
@@ -106,6 +126,17 @@ export function CompareLabPage() {
       .finally(() => setLoadingList(false));
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (selectedIds.length > 0) {
+      setQueryParams({
+        runs: selectedIds.join(","),
+        baseline: baselineId || null,
+        cluster: bootstrapMode !== "auto" ? bootstrapMode : null,
+        view: labMode === "ablation" ? "ablation" : null,
+      });
+    }
+  }, [selectedIds, baselineId, bootstrapMode, labMode, setQueryParams]);
 
   const toggleReceipt = (id: string) => {
     setSelectedIds((prev) => {

@@ -17,6 +17,7 @@ from eval_studio.core.registry import get_registry
 from eval_studio.core.schema import Sample, TaskSpec, TrustTier
 from eval_studio.gateway.secrets import contains_secret, redact_object, redact_secrets
 from eval_studio.scoring.calibrate import compute_calibration_report
+from eval_studio.tasks.health import analyze_task_health, inspect_tabular_columns
 from eval_studio.tasks.importers import (
     import_hf_dataset,
     list_starter_templates,
@@ -41,9 +42,13 @@ from eval_studio.web.schemas import (
     ByotValidateResponse,
     CalibrateRequest,
     CalibrateResponse,
+    ClusterHealthSummarySchema,
+    ColumnInspectResponse,
     DatasetUploadResponse,
+    PromptLengthStatsSchema,
     StartersListResponse,
     StarterTemplateItem,
+    TaskHealthResponse,
     TaskImportRequest,
     TaskImportResponse,
     TaskSource,
@@ -435,6 +440,104 @@ def get_task_detail(
         yaml_text=redact_secrets(yaml_text),
         spec=redact_object(spec.model_dump(mode="json")),
         sample_rows=preview_rows,
+    )
+
+
+@router.get("/tasks/{task_id:path}/health", response_model=TaskHealthResponse)
+def get_task_health(task_id: str, state: StateDep) -> TaskHealthResponse:
+    """Run pre-flight dataset health diagnostics for an allowed task path."""
+    cfg = state.config
+    resolved = _resolve_allowed_task_path(
+        task_id,
+        workspace_dir=cfg.workspace_dir,
+        tasks_dir=cfg.tasks_dir,
+        examples_dir=cfg.examples_dir,
+    )
+    try:
+        report = analyze_task_health(
+            resolved,
+            candidate_dirs=[
+                resolved.parent,
+                cfg.tasks_dir,
+                cfg.workspace_dir,
+                cfg.examples_dir.parent if cfg.examples_dir.is_dir() else None,
+            ],
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=redact_secrets(f"Failed to analyze task health: {exc}"),
+        ) from None
+
+    return TaskHealthResponse(
+        task_id=_format_task_path(resolved, cfg.workspace_dir, cfg.examples_dir),
+        total_samples=report.total_samples,
+        duplicate_prompt_count=report.duplicate_prompt_count,
+        duplicate_sample_ids=report.duplicate_sample_ids,
+        empty_reference_count=report.empty_reference_count,
+        empty_prompt_count=report.empty_prompt_count,
+        prompt_length_stats=PromptLengthStatsSchema(
+            min_tokens=report.prompt_length_stats.min_tokens,
+            median_tokens=report.prompt_length_stats.median_tokens,
+            p95_tokens=report.prompt_length_stats.p95_tokens,
+            max_tokens=report.prompt_length_stats.max_tokens,
+        ),
+        context_limit_warning=report.context_limit_warning,
+        choice_balance=report.choice_balance,
+        choice_imbalance_warning=report.choice_imbalance_warning,
+        cluster_summary=ClusterHealthSummarySchema(
+            detected_cluster_field=report.cluster_summary.detected_cluster_field,
+            n_clusters=report.cluster_summary.n_clusters,
+            clustered=report.cluster_summary.clustered,
+        ),
+        unit_bearing_reference_count=report.unit_bearing_reference_count,
+        recommend_clinical_normalize=report.recommend_clinical_normalize,
+        warnings=report.warnings,
+    )
+
+
+@router.post("/inspect-columns", response_model=ColumnInspectResponse)
+async def inspect_columns_endpoint(
+    state: StateDep,
+    file: Annotated[UploadFile, File(...)],
+) -> ColumnInspectResponse:
+    """Inspect an uploaded CSV/JSONL dataset and auto-detect column mappings + 5 preview rows."""
+    raw_name = (file.filename or "").strip()
+    if (
+        not raw_name
+        or "\x00" in raw_name
+        or "/" in raw_name
+        or "\\" in raw_name
+        or raw_name in {".", ".."}
+    ):
+        raise HTTPException(status_code=422, detail="Invalid dataset filename.")
+
+    from eval_studio.web.server import read_upload_limited
+
+    payload = await read_upload_limited(file, state.config.max_upload_bytes)
+    if not payload:
+        raise HTTPException(status_code=422, detail="Uploaded dataset file is empty.")
+
+    try:
+        res = inspect_tabular_columns(payload, raw_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from None
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=redact_secrets(f"Failed to inspect dataset columns: {exc}"),
+        ) from None
+
+    return ColumnInspectResponse(
+        filename=res.filename,
+        headers=res.headers,
+        prompt_col=res.prompt_col,
+        reference_col=res.reference_col,
+        choices_col=res.choices_col,
+        cluster_id_col=res.cluster_id_col,
+        category_col=res.category_col,
+        preview_rows=res.preview_rows,
+        total_previewed=res.total_previewed,
     )
 
 

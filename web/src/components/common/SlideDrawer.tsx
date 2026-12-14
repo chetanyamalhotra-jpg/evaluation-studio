@@ -54,7 +54,7 @@ export function SlideDrawer({
       aria-modal="true"
     >
       <div
-        className="fixed inset-0 backdrop-blur-[2px] transition-opacity"
+        className="fixed inset-0 transition-opacity"
         style={{ backgroundColor: "var(--bg-backdrop)" }}
         onClick={onClose}
         aria-hidden="true"

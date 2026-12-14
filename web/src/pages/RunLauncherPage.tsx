@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { Card, ErrorBanner, StatusBadge } from "../components/common";
 import { QuickComparePanel } from "../components/run/QuickComparePanel";
+import { useJobTray } from "../context/JobTrayContext";
+import { useSafeQueryParams } from "../hooks/useSafeNav";
 import type {
   CostEstimateResponse,
   ProviderPreset,
@@ -13,7 +15,11 @@ import type {
 import { formatDateTime, formatTokens, formatUsd } from "../utils/format";
 
 export function RunLauncherPage() {
-  const [mode, setMode] = useState<"standard" | "quick-compare">("standard");
+  const { registerRunJob } = useJobTray();
+  const { params } = useSafeQueryParams();
+  const [mode, setMode] = useState<"standard" | "quick-compare">(() =>
+    params.get("tab") === "quick-compare" ? "quick-compare" : "standard"
+  );
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [availableFilters, setAvailableFilters] = useState<string[]>([]);
@@ -69,8 +75,15 @@ export function RunLauncherPage() {
         setPresets(p.presets);
         setAvailableFilters(r.filters);
         setRunHistory(hist.runs);
-        if (t.tasks.length > 0 && !taskPath) {
+        const urlTask = params.get("task");
+        const urlLimit = params.get("limit");
+        if (urlTask) {
+          setTaskPath(urlTask);
+        } else if (t.tasks.length > 0 && !taskPath) {
           setTaskPath(t.tasks[0]!.path);
+        }
+        if (urlLimit) {
+          setLimit(urlLimit);
         }
       })
       .catch((err: unknown) => {
@@ -200,6 +213,13 @@ export function RunLauncherPage() {
     setError(null);
     try {
       const launched = await api.launchRun(buildPayload());
+      registerRunJob({
+        runId: launched.run_id,
+        label: taskPath.split("/").pop() ?? taskPath,
+        modelId,
+        total: limit.trim() ? Number(limit) : 0,
+        maxCostUsd: Number.parseFloat(maxCostUsd) || 1.0,
+      });
       subscribeRun(launched.run_id);
     } catch (err: unknown) {
       setRunStatus("failed");

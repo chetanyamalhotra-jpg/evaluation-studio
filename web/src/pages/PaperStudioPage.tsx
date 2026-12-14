@@ -1,7 +1,8 @@
-import { AlertTriangle, ChevronDown, ChevronRight, FileText, Globe, Lock, Table2, Upload } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, FileText, Globe, Lock, Play, Table2, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { Card, CodeBlock, ErrorBanner, StatusBadge } from "../components/common";
+import { useSafeNavigate } from "../hooks/useSafeNav";
 import type {
   ByopFetchResponse,
   CompiledSuiteSummary,
@@ -15,6 +16,7 @@ import type {
 import { shortHash } from "../utils/format";
 
 export function PaperStudioPage() {
+  const navigate = useSafeNavigate();
   const [samples, setSamples] = useState<PaperSampleSummary[]>([]);
   const [compiledSuites, setCompiledSuites] = useState<CompiledSuiteSummary[]>([]);
   const [paperPath, setPaperPath] = useState("");
@@ -571,6 +573,16 @@ export function PaperStudioPage() {
           title="Locked runnable task YAML"
           subtitle={`Saved to ${locked.yaml_path} (Suite SHA-256: ${shortHash(locked.suite_sha256)})`}
           padding="none"
+          actions={
+            <button
+              type="button"
+              onClick={() => navigate(`/run?task=${encodeURIComponent(locked.yaml_path)}`)}
+              className="telemetry-transition text-ui-sm inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-semibold hover:opacity-90"
+              style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
+            >
+              <Play className="h-3.5 w-3.5" /> Evaluate Compiled Paper
+            </button>
+          }
         >
           <CodeBlock code={locked.yaml_text} language="yaml" flush />
         </Card>

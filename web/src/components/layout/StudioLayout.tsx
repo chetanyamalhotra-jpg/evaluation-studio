@@ -1,8 +1,12 @@
-import { Moon, Sun } from "lucide-react";
+import { Layers, Moon, Search, Sun } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { api } from "../../api/client";
+import { useTheme } from "../../context/ThemeContext";
 import type { HealthResponse } from "../../types/evalStudio";
+import { preloadRoute } from "../../utils/routePreload";
+import { CommandPalette } from "./CommandPalette";
+import { JobTray } from "./JobTray";
 
 interface NavItem {
   to: string;
@@ -10,13 +14,13 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { to: "/", label: "Overview" },
-  { to: "/compare", label: "Compare" },
-  { to: "/run", label: "Run" },
-  { to: "/papers", label: "Papers" },
+  { to: "/", label: "Home" },
   { to: "/tests", label: "Tests" },
+  { to: "/papers", label: "Papers" },
+  { to: "/run", label: "Run" },
   { to: "/receipts", label: "Receipts" },
-  { to: "/settings", label: "Keys" },
+  { to: "/compare", label: "Compare" },
+  { to: "/settings", label: "Settings" },
 ];
 
 export interface StudioLayoutProps {
@@ -25,18 +29,9 @@ export interface StudioLayoutProps {
 
 export function StudioLayout({ children }: StudioLayoutProps) {
   const location = useLocation();
-  const [theme, setTheme] = useState<"dark" | "light">(() => {
-    const saved =
-      typeof window !== "undefined" ? window.localStorage.getItem("eval-studio-theme") : null;
-    return saved === "light" ? "light" : "dark";
-  });
+  const { theme, setTheme, surfaceMode, setSurfaceMode } = useTheme();
   const [health, setHealth] = useState<HealthResponse | null>(null);
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    document.documentElement.style.colorScheme = theme;
-    window.localStorage.setItem("eval-studio-theme", theme);
-  }, [theme]);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -47,13 +42,26 @@ export function StudioLayout({ children }: StudioLayoutProps) {
     return () => controller.abort();
   }, []);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   return (
     <div
-      className="flex min-h-screen w-full flex-col"
+      className="relative flex min-h-screen w-full flex-col"
       style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
     >
+      <div className="ambient-canvas" aria-hidden="true" />
+
       <header
-        className="telemetry-glass sticky top-0 z-30 border-b"
+        className="glass-chrome sticky top-0 z-30 border-b"
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <div className="mx-auto flex h-14 max-w-[1360px] items-center justify-between gap-4 px-4 sm:px-6">
@@ -85,6 +93,7 @@ export function StudioLayout({ children }: StudioLayoutProps) {
             </svg>
             <NavLink
               to="/"
+              onMouseEnter={() => preloadRoute("/")}
               className="text-[18px] font-bold tracking-[-0.025em] whitespace-nowrap"
               style={{ color: "var(--text-primary)" }}
             >
@@ -109,6 +118,8 @@ export function StudioLayout({ children }: StudioLayoutProps) {
                 key={item.to}
                 to={item.to}
                 end={item.to === "/"}
+                onMouseEnter={() => preloadRoute(item.to)}
+                onFocus={() => preloadRoute(item.to)}
                 className="telemetry-transition text-ui-base relative flex h-14 shrink-0 items-center px-2.5 whitespace-nowrap sm:px-3"
                 style={({ isActive }) => ({
                   color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
@@ -130,15 +141,30 @@ export function StudioLayout({ children }: StudioLayoutProps) {
             ))}
           </nav>
 
-          <div className="flex shrink-0 items-center gap-3">
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Open command palette"
+              className="telemetry-transition hidden h-8 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-[13px] hover:opacity-90 sm:inline-flex"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span className="font-mono-num">Ctrl+K</span>
+            </button>
+
             <span
-              className="font-mono-num text-ui-sm hidden items-center gap-2 md:inline-flex"
+              className="font-mono-num text-ui-sm hidden items-center gap-2 lg:inline-flex"
               style={{
                 color: health ? "var(--accent-emerald)" : "var(--accent-rose)",
               }}
             >
               <span
-                className="h-1.5 w-1.5 rounded-full"
+                className="h-1.5 w-1.5 rounded-sm"
                 style={{
                   backgroundColor: health ? "var(--accent-emerald)" : "var(--accent-rose)",
                 }}
@@ -149,6 +175,23 @@ export function StudioLayout({ children }: StudioLayoutProps) {
                   : "Online / MD"
                 : "Offline"}
             </span>
+
+            <button
+              type="button"
+              onClick={() => setSurfaceMode((prev) => (prev === "glass" ? "matte" : "glass"))}
+              className="telemetry-transition flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-[13px] hover:opacity-85"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--text-primary)",
+              }}
+              aria-label="Toggle glass or matte surface"
+              title={`Surface: ${surfaceMode === "glass" ? "Glass" : "Matte"}`}
+            >
+              <Layers className="h-3.5 w-3.5" style={{ color: "var(--accent-cyan)" }} />
+              <span className="hidden xl:inline">{surfaceMode === "glass" ? "Glass" : "Matte"}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
@@ -169,10 +212,13 @@ export function StudioLayout({ children }: StudioLayoutProps) {
 
       <main
         key={location.pathname}
-        className="animate-fade-slide-up mx-auto w-full max-w-[1360px] flex-1 px-4 py-7 sm:px-6"
+        className="animate-fade-slide-up relative z-10 mx-auto w-full max-w-[1360px] flex-1 px-4 py-7 sm:px-6"
       >
         {children}
       </main>
+
+      <JobTray />
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   );
 }

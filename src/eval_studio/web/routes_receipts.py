@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from eval_studio.cache.triage_store import TriageStore
+from eval_studio.cache.triage_store import ClinicianReviewRecord, TriageStore
 from eval_studio.core.execution import validate_filter_names
 from eval_studio.core.gate import GatePolicy, evaluate_gate
 from eval_studio.core.runner import build_judge_from_args, rescore_receipt
@@ -20,9 +20,11 @@ from eval_studio.receipts.manifest import ReceiptManifest
 from eval_studio.receipts.triage import (
     SingleTriageFilter,
     compute_triage_summary,
+    flatten_sample_scores,
     stream_filtered_samples,
 )
 from eval_studio.receipts.verify import verify_receipt
+from eval_studio.scoring.calibrate import compute_calibration_report
 from eval_studio.stats.ablation import AblationArmInput, compute_harness_ablation
 from eval_studio.stats.aggregation import mcnemar_test
 from eval_studio.stats.inference import (
@@ -41,6 +43,9 @@ from eval_studio.web.schemas import (
     AblationResponse,
     AblationRowSchema,
     CategoryBreakdownEntry,
+    ClinicianReviewItem,
+    ClinicianReviewRequest,
+    ClinicianReviewResponse,
     CompareMetricEntry,
     CompareRequest,
     CompareResponse,
@@ -57,6 +62,7 @@ from eval_studio.web.schemas import (
     NoiseFloorResponse,
     PairedBootstrapSummary,
     PairwiseComparison,
+    ReceiptCalibrationResponse,
     ReceiptDetailResponse,
     ReceiptListItem,
     ReceiptSamplesResponse,
@@ -746,6 +752,81 @@ def get_receipt_detail(receipt_id: str, state: StateDep) -> ReceiptDetailRespons
     )
 
 
+def _compute_receipt_calibration(
+    receipt_id: str,
+    samples: list[ScoredSample],
+    reviews: dict[str, ClinicianReviewRecord],
+    manifest: ReceiptManifest,
+) -> ReceiptCalibrationResponse:
+    prim_metric = next(iter(manifest.metrics.keys()), "exact_match")
+    split_count = 0
+    judge_labels: list[int] = []
+    human_labels: list[int] = []
+    human_crit = 0
+    all_judge_passes = 0
+    all_judge_total = 0
+
+    for sample in samples:
+        if bool(sample.metadata.get("needs_human_review")) or bool(
+            sample.metadata.get("judge_disagreement")
+        ):
+            split_count += 1
+        scores = flatten_sample_scores(sample)
+        auto_score = scores.get("llm_judge", scores.get(prim_metric))
+        if auto_score is not None:
+            all_judge_total += 1
+            if float(auto_score) >= 0.5:
+                all_judge_passes += 1
+
+        rev = reviews.get(sample.sample_id)
+        if rev is not None:
+            if rev.human_verdict == "critical_harm":
+                human_crit += 1
+            if auto_score is not None:
+                judge_labels.append(1 if float(auto_score) >= 0.5 else 0)
+                human_labels.append(1 if rev.human_verdict == "pass" else 0)
+
+    if not judge_labels:
+        return ReceiptCalibrationResponse(
+            receipt_id=receipt_id,
+            graded_count=len(reviews),
+            split_count=split_count,
+            total_samples=len(samples),
+            human_critical_harm_count=human_crit,
+            warnings=["No clinician verdicts recorded yet for calibration."],
+        )
+
+    p_obs = (all_judge_passes / all_judge_total) if all_judge_total > 0 else None
+    rep = compute_calibration_report(
+        judge_labels,
+        human_labels,
+        observed_pass_rate=p_obs,
+        positive_label=1,
+    )
+    return ReceiptCalibrationResponse(
+        receipt_id=receipt_id,
+        graded_count=len(reviews),
+        split_count=split_count,
+        total_samples=len(samples),
+        human_critical_harm_count=human_crit,
+        cohens_kappa=rep.cohens_kappa,
+        gwets_ac1=rep.gwets_ac1,
+        krippendorffs_alpha=rep.krippendorffs_alpha,
+        raw_agreement=rep.raw_agreement,
+        tp=rep.tp,
+        fp=rep.fp,
+        tn=rep.tn,
+        fn=rep.fn,
+        sensitivity=rep.sensitivity,
+        sensitivity_ci=rep.sensitivity_ci,
+        specificity=rep.specificity,
+        specificity_ci=rep.specificity_ci,
+        rogan_gladen_accuracy=rep.rogan_gladen_accuracy,
+        rogan_gladen_ci=rep.rogan_gladen_ci,
+        warnings=rep.warnings,
+    )
+
+
 @router.get("/{receipt_id}/samples", response_model=ReceiptSamplesResponse)
 def get_receipt_samples(
     receipt_id: str,
@@ -756,6 +837,10 @@ def get_receipt_samples(
     status: Annotated[Literal["all", "passed", "failed", "truncated"], Query()] = "all",
     triage_filter: Annotated[SingleTriageFilter, Query()] = "all",
     tag: Annotated[str | None, Query()] = None,
+    queue: Annotated[
+        Literal["needs_human_review", "critical_harm", "ungraded", "stratified_sample"] | None,
+        Query(),
+    ] = None,
 ) -> ReceiptSamplesResponse:
     """Stream paginated, triage-filtered, and searchable sample records from samples.jsonl."""
     receipt_dir = _resolve_receipt_dir(receipt_id, state)
@@ -770,20 +855,53 @@ def get_receipt_samples(
     store = TriageStore(state.effective_cache_dir())
     tmap = store.get_tags_for_receipt(receipt_dir.name)
     tag_counts = store.get_tag_counts(receipt_dir.name)
+    rmap = store.get_clinician_reviews(receipt_dir.name)
 
-    page = stream_filtered_samples(
-        samples_path,
-        offset=offset,
-        limit=limit,
-        q=q,
-        status=status,
-        triage_filter=triage_filter,
-        tag=tag,
-        triage_map=tmap,
-        expect_judge=expect_judge,
-    )
+    eff_triage_filter: SingleTriageFilter = triage_filter
+    if queue == "needs_human_review":
+        eff_triage_filter = "needs_human_review"
+    elif queue == "critical_harm":
+        eff_triage_filter = "critical_harm"
+
+    if queue in {"ungraded", "stratified_sample"}:
+        all_page = stream_filtered_samples(
+            samples_path,
+            offset=0,
+            limit=None,
+            q=q,
+            status=status,
+            triage_filter=eff_triage_filter,
+            tag=tag,
+            triage_map=tmap,
+            expect_judge=expect_judge,
+        )
+        filtered_list = all_page.samples
+        if queue == "ungraded":
+            filtered_list = [s for s in filtered_list if s.sample_id not in rmap]
+        elif queue == "stratified_sample" and len(filtered_list) > 25:
+            step = max(1, len(filtered_list) // 25)
+            filtered_list = filtered_list[::step][:25]
+        total_count = len(filtered_list)
+        sliced_samples = filtered_list[offset : offset + limit]
+    else:
+        page = stream_filtered_samples(
+            samples_path,
+            offset=offset,
+            limit=limit,
+            q=q,
+            status=status,
+            triage_filter=eff_triage_filter,
+            tag=tag,
+            triage_map=tmap,
+            expect_judge=expect_judge,
+        )
+        total_count = page.total
+        sliced_samples = page.samples
+
     triage_out: dict[str, SampleTriageItem] = {}
-    for s in page.samples:
+    reviews_out: dict[str, ClinicianReviewItem] = {}
+    samples_payload: list[dict[str, Any]] = []
+    for s in sliced_samples:
         rec = tmap.get(s.sample_id)
         if rec is not None:
             triage_out[s.sample_id] = SampleTriageItem(
@@ -793,15 +911,84 @@ def get_receipt_samples(
                 note=rec.note,
                 updated_at_utc=rec.updated_at_utc,
             )
+        rev = rmap.get(s.sample_id)
+        s_dict = s.model_dump(mode="json")
+        if rev is not None:
+            reviews_out[s.sample_id] = ClinicianReviewItem(
+                receipt_id=rev.receipt_id,
+                sample_id=rev.sample_id,
+                human_verdict=rev.human_verdict,
+                human_note=rev.human_note,
+                graded_at=rev.graded_at,
+            )
+            s_dict["human_verdict"] = rev.human_verdict
+            s_dict["human_note"] = rev.human_note
+        samples_payload.append(s_dict)
 
     return ReceiptSamplesResponse(
-        total=page.total,
+        total=total_count,
         offset=offset,
         limit=limit,
-        samples=[s.model_dump(mode="json") for s in page.samples],
+        samples=samples_payload,
         triage_by_sample=triage_out,
         tag_counts=tag_counts,
+        reviews_by_sample=reviews_out,
     )
+
+
+@router.put("/{receipt_id}/samples/{sample_id}/review", response_model=ClinicianReviewResponse)
+def put_sample_clinician_review(
+    receipt_id: str,
+    sample_id: str,
+    payload: ClinicianReviewRequest,
+    state: StateDep,
+) -> ClinicianReviewResponse:
+    """Persist or clear a clinician verdict for a sample and return updated live calibration."""
+    receipt_dir = _resolve_receipt_dir(receipt_id, state)
+    manifest, samples = _load_manifest_and_samples(receipt_dir)
+    store = TriageStore(state.effective_cache_dir())
+    try:
+        rec = store.set_clinician_review(
+            receipt_dir.name,
+            sample_id,
+            human_verdict=payload.human_verdict,
+            human_note=payload.human_note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from None
+
+    rmap = store.get_clinician_reviews(receipt_dir.name)
+    cal = _compute_receipt_calibration(receipt_dir.name, samples, rmap, manifest)
+    rev_item = (
+        ClinicianReviewItem(
+            receipt_id=rec.receipt_id,
+            sample_id=rec.sample_id,
+            human_verdict=rec.human_verdict,
+            human_note=rec.human_note,
+            graded_at=rec.graded_at,
+        )
+        if rec is not None
+        else None
+    )
+    return ClinicianReviewResponse(
+        receipt_id=receipt_dir.name,
+        sample_id=sample_id,
+        review=rev_item,
+        calibration=cal,
+    )
+
+
+@router.get("/{receipt_id}/calibration", response_model=ReceiptCalibrationResponse)
+def get_receipt_calibration(
+    receipt_id: str,
+    state: StateDep,
+) -> ReceiptCalibrationResponse:
+    """Compute live clinician-vs-judge agreement and Rogan-Gladen accuracy for a receipt."""
+    receipt_dir = _resolve_receipt_dir(receipt_id, state)
+    manifest, samples = _load_manifest_and_samples(receipt_dir)
+    store = TriageStore(state.effective_cache_dir())
+    rmap = store.get_clinician_reviews(receipt_dir.name)
+    return _compute_receipt_calibration(receipt_dir.name, samples, rmap, manifest)
 
 
 @router.put("/{receipt_id}/samples/{sample_id}/triage", response_model=SampleTriageResponse)
