@@ -11,7 +11,13 @@ import yaml
 
 from eval_studio.gateway.base import InferenceGateway
 from eval_studio.paper.extract import read_paper_text
-from eval_studio.paper.schema import CompiledPaperSuite, ExtractedItem, VerificationStatus
+from eval_studio.paper.ingest import ingest_paper
+from eval_studio.paper.schema import (
+    CompiledPaperSuite,
+    ExtractedItem,
+    PaperTable,
+    VerificationStatus,
+)
 from eval_studio.paper.verify import AnswerabilityVerifier
 
 
@@ -36,19 +42,38 @@ def compile_paper(
 ) -> CompiledPaperSuite:
     """Run Stage 2 verification gate and SHA-256 lock approved items into a suite."""
     source_text: str | None = None
+    tables: list[PaperTable] = []
     try:
-        source_text = read_paper_text(source_path)
+        parsed = ingest_paper(source_path)
+        source_text = parsed.text
+        tables = parsed.tables
     except Exception:
-        source_text = None
+        try:
+            source_text = read_paper_text(source_path)
+        except Exception:
+            source_text = None
 
+    mode_key = "mode_b" if "mode_b" in extraction_mode else "mode_a"
+    resolved_paper_id = source_path.stem
     verifier = AnswerabilityVerifier(verifier_model=verifier_model, gateway=verifier_gateway)
     approved: list[ExtractedItem] = []
 
     for item in items:
-        outcome = verifier.verify_item(item, source_text=source_text)
+        outcome = verifier.verify_item(
+            item,
+            source_text=source_text,
+            tables=tables,
+            extraction_mode=mode_key,
+        )
         if outcome.status == VerificationStatus.APPROVED:
-            canonical = item.model_dump_json(exclude={"item_sha256", "verification_status"})
-            locked_item = item.model_copy(
+            stamped = item.model_copy(
+                update={
+                    "paper_id": item.paper_id or resolved_paper_id,
+                    "cluster_id": item.cluster_id or item.paper_id or resolved_paper_id,
+                }
+            )
+            canonical = stamped.model_dump_json(exclude={"item_sha256", "verification_status"})
+            locked_item = stamped.model_copy(
                 update={
                     "verification_status": VerificationStatus.APPROVED,
                     "item_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
@@ -81,6 +106,8 @@ def suite_to_task_yaml_dict(suite: CompiledPaperSuite) -> dict[str, Any]:
             "target": item.reference_answer,
             "rubric": item.rubric,
             "category": item.category,
+            "paper_id": item.paper_id or Path(suite.source_path).stem,
+            "cluster_id": item.cluster_id or item.paper_id or Path(suite.source_path).stem,
             "citations": [c.model_dump() for c in item.citations],
             "item_sha256": item.item_sha256,
         }

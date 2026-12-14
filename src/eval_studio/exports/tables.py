@@ -7,7 +7,7 @@ import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from eval_studio.core.schema import ScoredSample
 from eval_studio.gateway.secrets import redact_secrets
@@ -205,6 +205,8 @@ def build_comparison_tables(
     bootstrap_iters: int = 1000,
     cluster_by: str | None = None,
     bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto",
+    ablation_mode: bool = False,
+    gate_report: Any | None = None,
 ) -> TableExportResult:
     """Build publication-ready Markdown and booktabs LaTeX comparison tables."""
     loaded, excluded_ids, warnings = load_receipts_for_export(
@@ -523,6 +525,88 @@ def build_comparison_tables(
         ]
     )
     latex = redact_secrets("\n".join(tex_lines) + "\n")
+
+    if ablation_mode and loaded:
+        from eval_studio.stats.ablation import AblationArmInput, compute_harness_ablation
+
+        arms = [
+            AblationArmInput(receipt_id=b.receipt_id, manifest=b.manifest, samples=b.samples)
+            for b in loaded
+        ]
+        abl = compute_harness_ablation(
+            arms,
+            baseline_id=baseline_id,
+            metric=primary_metric,
+            cluster_by=cluster_by or "auto",
+        )
+        warnings.extend(abl.warnings)
+        md_extra = [
+            "",
+            "### Harness Ablation Factors",
+            f"- Model Locked: `{abl.model_locked}` ({', '.join(abl.model_ids)})",
+            f"- Varying Factors: `{', '.join(abl.varying_factors) or 'none'}`",
+            "",
+            "| Arm | Factors | Score | Delta | p (BH-FDR) | Cost Delta | Score/USD |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        tex_extra = [
+            "",
+            r"\begin{table}[ht]",
+            r"\centering",
+            r"\begin{tabular}{llrrrr}",
+            r"\toprule",
+            r"Arm & Factors & Score & Delta & p (BH-FDR) & Cost Delta \\",
+            r"\midrule",
+        ]
+        for ar in abl.rows:
+            f_str = ", ".join(f"{k}={v}" for k, v in ar.varying_values.items()) or "baseline"
+            d_str = f"{ar.delta_vs_baseline:+.4f}" if ar.delta_vs_baseline is not None else "--"
+            p_str = f"{ar.p_adj_bh:.4f}" if ar.p_adj_bh is not None else "--"
+            cd_str = f"${ar.cost_delta_usd:+.4f}" if ar.cost_delta_usd is not None else "--"
+            eff_str = (
+                f"{ar.score_delta_per_dollar:+.2f}"
+                if ar.score_delta_per_dollar is not None
+                else "--"
+            )
+            md_extra.append(
+                f"| `{ar.receipt_id}` | {f_str} | {ar.score * 100:.2f}% | "
+                f"{d_str} | {p_str} | {cd_str} | {eff_str} |"
+            )
+            tex_extra.append(
+                f"{escape_latex(ar.receipt_id)} & {escape_latex(f_str)} & "
+                f"{ar.score * 100:.2f}\\% & {escape_latex(d_str)} & "
+                f"{escape_latex(p_str)} & {escape_latex(cd_str)} \\\\"
+            )
+        tex_extra.extend(
+            [
+                r"\bottomrule",
+                r"\end{tabular}",
+                r"\caption{Controlled harness ablation summary.}",
+                r"\end{table}",
+            ]
+        )
+        markdown = redact_secrets(markdown + "\n".join(md_extra) + "\n")
+        latex = redact_secrets(latex + "\n".join(tex_extra) + "\n")
+
+    if gate_report is not None:
+        verdict = "PASS" if getattr(gate_report, "passed", False) else "FAILED"
+        exit_c = getattr(gate_report, "exit_code", 1)
+        md_gate = [
+            "",
+            f"### CI Regression Gate Verdict: **{verdict}** (exit {exit_c})",
+        ]
+        tex_gate = [
+            "",
+            f"% CI Regression Gate Verdict: {escape_latex(verdict)}",
+        ]
+        for chk in getattr(gate_report, "checks", []):
+            st = "PASS" if chk.passed else "FAIL"
+            md_gate.append(f"- `{chk.name}` [{st}]: {chk.message}")
+            tex_gate.append(
+                f"% - {escape_latex(chk.name)} [{st}]: {escape_latex(chk.message)}"
+            )
+        markdown = redact_secrets(markdown + "\n".join(md_gate) + "\n")
+        latex = redact_secrets(latex + "\n".join(tex_gate) + "\n")
 
     return TableExportResult(
         markdown=markdown,

@@ -6,12 +6,18 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from eval_studio.core.schema import EvalRequest, OutputType
 from eval_studio.gateway.base import InferenceGateway
 from eval_studio.gateway.secrets import redact_secrets
-from eval_studio.paper.schema import Citation, ExtractedItem, VerificationStatus
+from eval_studio.paper.ingest import ingest_paper
+from eval_studio.paper.schema import (
+    Citation,
+    ExtractedItem,
+    PaperTable,
+    VerificationStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +63,41 @@ character-for-character from the source chunk text.
           "page": 1,
           "section": "Section heading",
           "quote": "Exact verbatim substring from source text"
+        }}
+      ]
+    }}
+  ]
+}}
+
+Source paper chunk {chunk_idx}/{total_chunks}:
+{chunk_text}
+"""
+
+_MODE_B_EXTRACTION_PROMPT = """\
+You are a rigorous clinical-scientific benchmark auditor (BYOP Mode B). Extract high-rigor \
+evaluation items testing claim veracity, cohort denominators/tables, study limitations/caveats, \
+and overclaiming traps strictly grounded in the source paper chunk below.
+
+Rules:
+- Every item MUST include at least one verbatim citation with 1-based `page`, exact `section`, \
+optional `table_id` (e.g. "Table_1" when citing a table), and an exact verbatim `quote` substring \
+copied character-for-character from the source prose or table cell/row.
+- Do NOT generate trivial copy-paste recall questions. Questions MUST NOT leak `reference_answer`.
+- Respond ONLY with a single valid JSON object (no markdown fences, no prose) matching this schema:
+{{
+  "items": [
+    {{
+      "item_id": "paper-modeb-chunk{chunk_idx}-001",
+      "question": "Rigorous clinical/scientific audit question",
+      "reference_answer": "Precise grounded answer",
+      "rubric": "Grading criteria specifying exact numbers, denominators, or caveats",
+      "category": "claim_veracity | cohort_denominator | limitation_caveat | overclaiming_trap",
+      "citations": [
+        {{
+          "page": 1,
+          "section": "Section heading",
+          "table_id": null,
+          "quote": "Exact verbatim substring from source text or table"
         }}
       ]
     }}
@@ -554,6 +595,115 @@ def _recover_complete_item_dicts(candidate: str) -> list[dict[str, Any]]:
     return recovered
 
 
+def _extract_deterministic_mode_b_items(
+    text: str,
+    tables: list[PaperTable],
+    stem: str,
+    *,
+    paper_id: str,
+) -> list[ExtractedItem]:
+    """Deterministically extract Mode B (claims, denominators, limitations, traps) offline."""
+    items: list[ExtractedItem] = []
+    idx = 0
+
+    for table in tables:
+        if not table.rows:
+            continue
+        for r_idx, row in enumerate(table.rows, start=1):
+            non_empty = [c.strip() for c in row if c.strip()]
+            if len(non_empty) < 2:
+                continue
+            label = non_empty[0]
+            val = non_empty[1]
+            quote_line = f"| {' | '.join(row)} |"
+            if quote_line not in table.markdown:
+                quote_line = val
+            idx += 1
+            items.append(
+                ExtractedItem(
+                    item_id=f"{stem}-modeb-{idx:03d}",
+                    question=(
+                        f"In {table.table_id}, what cohort denominator or outcome value is "
+                        f"reported for '{label}'?"
+                    ),
+                    reference_answer=val,
+                    rubric=(
+                        f"Answer must accurately report '{val}' from "
+                        f"{table.table_id} row {r_idx}."
+                    ),
+                    category="cohort_denominator",
+                    paper_id=paper_id,
+                    cluster_id=paper_id,
+                    citations=[
+                        Citation(
+                            page=table.page,
+                            section=table.caption or table.table_id,
+                            table_id=table.table_id,
+                            quote=quote_line if quote_line in table.markdown else non_empty[1],
+                        )
+                    ],
+                )
+            )
+
+    current_section = "Body"
+    for line in text.splitlines():
+        stripped = line.strip()
+        if m := _HEADING_RE.match(stripped):
+            current_section = m.group(2).strip()
+            continue
+        if len(stripped.split()) < 6 or stripped.startswith("|"):
+            continue
+        lowered_sec = current_section.casefold()
+        if (
+            "limitation" in lowered_sec
+            or "caveat" in lowered_sec
+            or "exclusion" in stripped.casefold()
+        ):
+            idx += 1
+            words = stripped.split()
+            ref_answer = " ".join(words[-5:]).rstrip(".!?")
+            items.append(
+                ExtractedItem(
+                    item_id=f"{stem}-modeb-{idx:03d}",
+                    question=(
+                        f"What key methodological boundary or caveat is noted in {current_section} "
+                        f"(audit item {idx})?"
+                    ),
+                    reference_answer=ref_answer,
+                    rubric=f"Must identify the limitation/caveat grounded in {current_section}.",
+                    category="limitation_caveat",
+                    paper_id=paper_id,
+                    cluster_id=paper_id,
+                    citations=[Citation(page=1, section=current_section, quote=stripped)],
+                )
+            )
+        elif _NUMBER_TOKEN_RE.search(stripped):
+            num_match = _NUMBER_TOKEN_RE.search(stripped)
+            if not num_match:
+                continue
+            ref_answer = num_match.group(0).strip()
+            idx += 1
+            items.append(
+                ExtractedItem(
+                    item_id=f"{stem}-modeb-{idx:03d}",
+                    question=(
+                        f"Verify the quantitative effect or sample count reported in "
+                        f"{current_section} (audit item {idx})."
+                    ),
+                    reference_answer=ref_answer,
+                    rubric=f"Must state '{ref_answer}' without overclaiming causality.",
+                    category="claim_veracity",
+                    paper_id=paper_id,
+                    cluster_id=paper_id,
+                    citations=[Citation(page=1, section=current_section, quote=stripped)],
+                )
+            )
+
+    if not items:
+        return _extract_deterministic_markdown_items(text, stem)
+    return items
+
+
 def _entries_to_extracted_items(raw_items: list[Any]) -> list[ExtractedItem]:
     """Convert raw parsed item dicts into ExtractedItem models, preserving uncited items."""
     results: list[ExtractedItem] = []
@@ -731,15 +881,56 @@ class PaperExtractor:
             0, min(chunk_overlap_chars, max(0, (self.chunk_max_chars // 2) - 1))
         )
 
-    def extract_from_path(self, source_path: Path) -> list[ExtractedItem]:
+    def extract_from_path(
+        self,
+        source_path: Path,
+        *,
+        extraction_mode: Literal["mode_a", "mode_b"] = "mode_a",
+        paper_id: str | None = None,
+    ) -> list[ExtractedItem]:
         """Parse PDF/Markdown and extract candidate items across all paper chunks."""
-        text = read_paper_text(source_path)
+        parsed = ingest_paper(source_path)
+        text = parsed.text
+        resolved_paper_id = paper_id or source_path.stem
+        is_mode_b = extraction_mode == "mode_b"
+
         if self.gateway is not None:
-            chunks = _chunk_paper_sections(
-                text,
-                max_chars=self.chunk_max_chars,
-                overlap_chars=self.chunk_overlap_chars,
-            )
+            if parsed.chunks:
+                raw_blocks: list[str] = []
+                for c in parsed.chunks:
+                    prefix = f"[PAGE {c.page}]\n## {c.section}"
+                    if c.table_id:
+                        prefix += f" ({c.table_id})"
+                    raw_blocks.append(f"{prefix}\n{c.text}")
+                chunks = []
+                buf = ""
+                for blk in raw_blocks:
+                    if len(blk) > self.chunk_max_chars:
+                        if buf:
+                            chunks.append(buf)
+                            buf = ""
+                        chunks.extend(
+                            _chunk_paper_sections(
+                                blk,
+                                max_chars=self.chunk_max_chars,
+                                overlap_chars=self.chunk_overlap_chars,
+                            )
+                        )
+                    elif buf and len(buf) + 2 + len(blk) <= self.chunk_max_chars:
+                        buf = f"{buf}\n\n{blk}"
+                    else:
+                        if buf:
+                            chunks.append(buf)
+                        buf = blk
+                if buf:
+                    chunks.append(buf)
+            else:
+                chunks = _chunk_paper_sections(
+                    text,
+                    max_chars=self.chunk_max_chars,
+                    overlap_chars=self.chunk_overlap_chars,
+                )
+            prompt_tmpl = _MODE_B_EXTRACTION_PROMPT if is_mode_b else _EXTRACTION_SCHEMA_PROMPT
             total_chunks = len(chunks)
             chunk_reqs = [
                 EvalRequest(
@@ -747,7 +938,7 @@ class PaperExtractor:
                     sample_id=f"{source_path.stem}-chunk{idx}",
                     task_name="compile_paper",
                     output_type=OutputType.GENERATE_UNTIL,
-                    context=_EXTRACTION_SCHEMA_PROMPT.format(
+                    context=prompt_tmpl.format(
                         chunk_idx=idx,
                         total_chunks=total_chunks,
                         chunk_text=chunk,
@@ -758,6 +949,28 @@ class PaperExtractor:
             responses = self.gateway.generate_until(chunk_reqs)
             all_items: list[ExtractedItem] = []
             for resp in responses:
-                all_items.extend(_parse_gateway_items(resp.text or ""))
+                for item in _parse_gateway_items(resp.text or ""):
+                    all_items.append(
+                        item.model_copy(
+                            update={
+                                "paper_id": item.paper_id or resolved_paper_id,
+                                "cluster_id": item.cluster_id or resolved_paper_id,
+                            }
+                        )
+                    )
             return _deduplicate_items(all_items)
-        return _extract_deterministic_markdown_items(text, source_path.stem)
+
+        if is_mode_b:
+            return _extract_deterministic_mode_b_items(
+                text, parsed.tables, source_path.stem, paper_id=resolved_paper_id
+            )
+        base_items = _extract_deterministic_markdown_items(text, source_path.stem)
+        return [
+            item.model_copy(
+                update={
+                    "paper_id": item.paper_id or resolved_paper_id,
+                    "cluster_id": item.cluster_id or resolved_paper_id,
+                }
+            )
+            for item in base_items
+        ]

@@ -1,13 +1,16 @@
-import { FileText, Lock, Upload } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, FileText, Globe, Lock, Table2, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { Card, CodeBlock, ErrorBanner, StatusBadge } from "../components/common";
 import type {
+  ByopFetchResponse,
   CompiledSuiteSummary,
   ExtractedItem,
   PaperCompileResponse,
+  PaperExtractionMode,
   PaperLockResponse,
   PaperSampleSummary,
+  PaperTableSchema,
 } from "../types/evalStudio";
 import { shortHash } from "../utils/format";
 
@@ -17,6 +20,10 @@ export function PaperStudioPage() {
   const [paperPath, setPaperPath] = useState("");
   const [suiteName, setSuiteName] = useState("clinical_paper_suite");
   const [mode, setMode] = useState<"heuristic" | "mock" | "http-byok">("mock");
+  const [extractionMode, setExtractionMode] = useState<PaperExtractionMode>("mode_a");
+  const [fetchIdentifier, setFetchIdentifier] = useState("");
+  const [fetchedPaper, setFetchedPaper] = useState<ByopFetchResponse | null>(null);
+  const [tablesOpen, setTablesOpen] = useState(true);
   const [compiled, setCompiled] = useState<PaperCompileResponse | null>(null);
   const [editableItems, setEditableItems] = useState<ExtractedItem[]>([]);
   const [locked, setLocked] = useState<PaperLockResponse | null>(null);
@@ -56,6 +63,27 @@ export function PaperStudioPage() {
     }
   };
 
+  const handleFetchById = async () => {
+    const trimmed = fetchIdentifier.trim();
+    if (!trimmed) return;
+    setBusy(true);
+    setError(null);
+    setCompiled(null);
+    setLocked(null);
+    try {
+      const res = await api.fetchPaper(trimmed);
+      setFetchedPaper(res);
+      setPaperPath(res.saved_path);
+      const slug = res.paper_id.replace(/[^A-Za-z0-9._-]+/g, "_");
+      setSuiteName(`${slug}_suite`);
+      await refreshPapers();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Paper fetch failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCompile = async () => {
     if (!paperPath) return;
     setBusy(true);
@@ -66,6 +94,7 @@ export function PaperStudioPage() {
         paper_path: paperPath,
         suite_name: suiteName,
         mode,
+        extraction_mode: extractionMode,
       });
       setCompiled(res);
       setEditableItems(res.approved_items);
@@ -96,6 +125,11 @@ export function PaperStudioPage() {
       setBusy(false);
     }
   };
+
+  const previewTables: PaperTableSchema[] =
+    compiled?.tables && compiled.tables.length > 0
+      ? compiled.tables
+      : (fetchedPaper?.tables ?? []);
 
   return (
     <div className="space-y-6">
@@ -158,6 +192,70 @@ export function PaperStudioPage() {
                 className="input-control font-mono-num w-full px-3 py-2"
               />
             </label>
+
+            <div className="text-ui-sm space-y-1.5">
+              <span className="block" style={{ color: "var(--text-secondary)" }}>
+                Import by ID (arXiv, PMID, PMCID)
+              </span>
+              <div className="flex gap-2">
+                <input
+                  value={fetchIdentifier}
+                  onChange={(e) => setFetchIdentifier(e.target.value)}
+                  placeholder="arxiv:2401.12345 or pmcid:PMC10987654"
+                  className="input-control font-mono-num w-full px-3 py-2"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !fetchIdentifier.trim()}
+                  onClick={() => void handleFetchById()}
+                  className="telemetry-transition text-ui-sm inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-3 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                  style={{
+                    borderColor: "var(--accent-cyan)",
+                    color: "var(--accent-cyan)",
+                    backgroundColor: "var(--bg-elevated)",
+                  }}
+                >
+                  <Globe className="h-4 w-4" /> Fetch Paper
+                </button>
+              </div>
+            </div>
+
+            <div className="text-ui-sm space-y-1.5 sm:col-span-2">
+              <span className="block" style={{ color: "var(--text-secondary)" }}>
+                Extraction rigor mode
+              </span>
+              <div
+                role="radiogroup"
+                aria-label="Extraction rigor mode"
+                className="inline-flex w-full divide-x overflow-hidden rounded-md border"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                {(
+                  [
+                    { id: "mode_a", label: "Mode A (Comprehension)" },
+                    { id: "mode_b", label: "Mode B (Claims, Tables & Limitations)" },
+                  ] as const
+                ).map((em) => {
+                  const active = extractionMode === em.id;
+                  return (
+                    <button
+                      key={em.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => setExtractionMode(em.id)}
+                      className="telemetry-transition text-ui-sm flex-1 cursor-pointer px-3 py-2 font-medium"
+                      style={{
+                        backgroundColor: active ? "var(--accent-cyan-soft)" : "var(--bg-elevated)",
+                        color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {em.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <div className="text-ui-sm space-y-1.5">
               <span className="block" style={{ color: "var(--text-secondary)" }}>
@@ -255,8 +353,135 @@ export function PaperStudioPage() {
         </Card>
       </div>
 
+      {fetchedPaper?.abstract_only && (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-md border p-4 text-[13px]"
+          style={{
+            borderColor: "var(--accent-amber)",
+            backgroundColor: "rgba(245, 158, 11, 0.08)",
+            color: "var(--accent-amber)",
+          }}
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <p className="font-semibold">
+              Abstract Only ({fetchedPaper.paper_id})
+            </p>
+            <p className="mt-0.5" style={{ color: "var(--text-secondary)" }}>
+              {fetchedPaper.warnings[0] ??
+                "Remote source returned title and abstract only; full text and tables were not available."}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {previewTables.length > 0 && (
+        <Card
+          title={`Extracted tables preview (${previewTables.length})`}
+          subtitle="Structured tables parsed for Mode B cohort denominator verification"
+          padding="none"
+          actions={
+            <button
+              type="button"
+              onClick={() => setTablesOpen((v) => !v)}
+              className="text-ui-sm inline-flex cursor-pointer items-center gap-1 font-medium"
+              style={{ color: "var(--accent-cyan)" }}
+            >
+              {tablesOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+              {tablesOpen ? "Collapse" : "Expand"}
+            </button>
+          }
+        >
+          {tablesOpen && (
+            <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+              {previewTables.map((tbl) => (
+                <div key={tbl.table_id} className="space-y-2 p-5">
+                  <div className="flex items-center gap-2 text-ui-sm font-semibold">
+                    <Table2 className="h-4 w-4" style={{ color: "var(--accent-cyan)" }} />
+                    <span>{tbl.table_id}</span>
+                    {tbl.caption && (
+                      <span style={{ color: "var(--text-secondary)" }}>{tbl.caption}</span>
+                    )}
+                    <span className="font-mono-num ml-auto" style={{ color: "var(--text-muted)" }}>
+                      p.{tbl.page}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-[13px]">
+                      <thead>
+                        <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
+                          {tbl.headers.map((h, hi) => (
+                            <th
+                              key={hi}
+                              className="px-3 py-1.5 text-left font-medium"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {h}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tbl.rows.slice(0, 5).map((row, ri) => (
+                          <tr
+                            key={ri}
+                            className="border-b"
+                            style={{ borderColor: "var(--border-subtle)" }}
+                          >
+                            {row.map((cell, ci) => (
+                              <td key={ci} className="font-mono-num px-3 py-1.5">
+                                {cell}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
       {compiled && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="space-y-4">
+          {compiled.category_counts && Object.keys(compiled.category_counts).length > 0 && (
+            <div
+              className="flex flex-wrap items-center gap-3 rounded-md border px-4 py-3 text-[13px]"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--bg-surface)",
+              }}
+            >
+              <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                Category Breakdown ({compiled.extraction_mode ?? extractionMode}):
+              </span>
+              {Object.entries(compiled.category_counts).map(([cat, count]) => (
+                <span
+                  key={cat}
+                  className="font-mono-num rounded border px-2 py-0.5"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--accent-cyan)",
+                  }}
+                >
+                  {cat}: {count}
+                </span>
+              ))}
+              {compiled.cluster_id && (
+                <span
+                  className="font-mono-num ml-auto"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  cluster_id={compiled.cluster_id}
+                </span>
+              )}
+            </div>
+          )}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <Card
             title={`Stage 2 approved items (${editableItems.length})`}
             subtitle="Verbatim citation-grounded items ready for SHA-256 locking"
@@ -293,7 +518,8 @@ export function PaperStudioPage() {
                         color: "var(--text-secondary)",
                       }}
                     >
-                      p.{c.page} ({c.section}): &ldquo;{c.quote}&rdquo;
+                      p.{c.page} ({c.section}
+                      {c.table_id ? ` | ${c.table_id}` : ""}): &ldquo;{c.quote}&rdquo;
                     </blockquote>
                   ))}
                 </div>
@@ -336,6 +562,7 @@ export function PaperStudioPage() {
               </div>
             )}
           </Card>
+          </div>
         </div>
       )}
 

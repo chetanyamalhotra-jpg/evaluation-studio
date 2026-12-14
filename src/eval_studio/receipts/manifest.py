@@ -78,6 +78,7 @@ class ReceiptManifest(BaseModel):
     inter_judge_agreement: dict[str, Any] | None = None
     variance_decomposition: dict[str, Any] | None = None
     cluster_metadata: dict[str, Any] | None = None
+    harness_config: dict[str, Any] | None = None
     manifest_sha256: str = ""
 
 
@@ -223,5 +224,7 @@ def compute_manifest_digest(manifest: ReceiptManifest) -> str:
         exclude.add("variance_decomposition")
     if manifest.cluster_metadata is None:
         exclude.add("cluster_metadata")
+    if manifest.harness_config is None:
+        exclude.add("harness_config")
     canonical = manifest.model_dump_json(exclude=exclude)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

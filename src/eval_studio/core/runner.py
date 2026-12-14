@@ -94,6 +94,7 @@ from eval_studio.scoring.metrics import (
     whole_word_match,
     word_perplexity,
 )
+from eval_studio.stats.ablation import build_harness_config
 from eval_studio.stats.aggregation import SubtaskStats, aggregate_group
 from eval_studio.stats.bootstrap import bootstrap_stderr
 from eval_studio.stats.fewshot import SampledFewShot, assign_fewshot_sets
@@ -1015,6 +1016,7 @@ def run_evaluation(
     failed_mode: FailedMode = "errors",
     filter_names: Sequence[str] | None = None,
     continue_on_error: bool = False,
+    num_fewshot_override: int | None = None,
 ) -> ReceiptManifest:
     """Execute the full 4-stage evaluation pipeline and write a Portable Eval Receipt bundle."""
     if resume_from is not None and rerun_failed_from is not None:
@@ -1026,6 +1028,8 @@ def run_evaluation(
         load_plugins(plugins, trust_remote_code=config.trust_remote_code)
 
     spec = load_task_spec(task_path, trust_remote_code=config.trust_remote_code)
+    if num_fewshot_override is not None:
+        spec = spec.model_copy(update={"num_fewshot": num_fewshot_override})
     val = validate_task_spec(
         spec,
         enable_thinking=config.enable_thinking,
@@ -1975,6 +1979,26 @@ def run_evaluation(
         inter_judge_agreement=inter_judge,
         variance_decomposition=var_decomp,
         cluster_metadata=cluster_meta,
+        harness_config=build_harness_config(
+            model_id=gw.model_id,
+            base_url=eff_base_url,
+            enable_thinking=config.enable_thinking,
+            reasoning_effort=eff_reasoning_effort,
+            few_shot_k=spec.num_fewshot,
+            prompt_template=spec.doc_to_text,
+            filter_preset=cleaned_filters or None,
+            temperature=eff_gen_kwargs.get("temperature"),
+            max_tokens=(
+                eff_gen_kwargs.get("max_tokens")
+                or eff_gen_kwargs.get("max_gen_toks")
+                or config.limits.max_tokens
+            ),
+            system_prompt=(
+                str(spec.metadata["system_prompt"])
+                if spec.metadata.get("system_prompt")
+                else None
+            ),
+        ),
     )
     signed_manifest = _write_receipt_bundle(output_dir, manifest, scored_samples)
     run_state.update_run_status(

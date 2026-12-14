@@ -100,6 +100,8 @@ def build_standalone_html_report(
     triage_store: TriageStore | None = None,
     cluster_by: str | None = None,
     bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto",
+    ablation_mode: bool = False,
+    gate_report: Any | None = None,
 ) -> str:
     """Build a single-file offline HTML report with zero external CDN links and strict escaping."""
     table_res = build_comparison_tables(
@@ -109,6 +111,8 @@ def build_standalone_html_report(
         include_unreportable=include_unreportable,
         cluster_by=cluster_by,
         bootstrap_mode=bootstrap_mode,
+        ablation_mode=ablation_mode,
+        gate_report=gate_report,
     )
     loaded, _, _ = load_receipts_for_export(
         receipt_dirs,
@@ -256,6 +260,60 @@ def build_standalone_html_report(
         )
 
     svg_chart = _build_inline_svg_chart(table_res.rows)
+    extra_sections_html = ""
+    if ablation_mode and loaded:
+        from eval_studio.stats.ablation import AblationArmInput, compute_harness_ablation
+
+        arms = [
+            AblationArmInput(receipt_id=b.receipt_id, manifest=b.manifest, samples=b.samples)
+            for b in loaded
+        ]
+        abl = compute_harness_ablation(
+            arms,
+            baseline_id=baseline_id,
+            metric=primary_metric,
+            cluster_by=cluster_by or "auto",
+        )
+        abl_rows_list: list[str] = []
+        for ar in abl.rows:
+            f_txt = ", ".join(f"{k}={v}" for k, v in ar.varying_values.items()) or "baseline"
+            d_txt = f"{ar.delta_vs_baseline:+.4f}" if ar.delta_vs_baseline is not None else "--"
+            p_txt = f"{ar.p_adj_bh:.4f}" if ar.p_adj_bh is not None else "--"
+            c_txt = f"${ar.cost_delta_usd:+.4f}" if ar.cost_delta_usd is not None else "--"
+            abl_rows_list.append(
+                "<tr>"
+                f"<td>{_safe_text(ar.receipt_id)}</td>"
+                f"<td>{_safe_text(f_txt)}</td>"
+                f'<td class="num">{ar.score * 100:.2f}%</td>'
+                f'<td class="num">{_safe_text(d_txt)}</td>'
+                f'<td class="num">{_safe_text(p_txt)}</td>'
+                f'<td class="num">{_safe_text(c_txt)}</td>'
+                "</tr>"
+            )
+        abl_rows_html = "".join(abl_rows_list)
+        extra_sections_html += (
+            '<div class="card"><div class="card-hd"><span>Harness Ablation Matrix</span>'
+            '<span style="color:var(--muted);font-size:13px;">'
+            f"Model locked: {_safe_text(str(abl.model_locked))}</span>"
+            '</div><div style="overflow-x:auto;"><table><thead><tr>'
+            '<th>Arm</th><th>Varying Factors</th><th style="text-align:right;">Score</th>'
+            '<th style="text-align:right;">Delta</th>'
+            '<th style="text-align:right;">p (BH-FDR)</th>'
+            '<th style="text-align:right;">Cost Delta</th>'
+            f"</tr></thead><tbody>{abl_rows_html}</tbody></table></div></div>"
+        )
+    if gate_report is not None:
+        verdict = "PASS" if getattr(gate_report, "passed", False) else "FAILED"
+        chk_items = "".join(
+            f"<li><strong>{_safe_text(c.name)}</strong> "
+            f"[{'PASS' if c.passed else 'FAIL'}]: {_safe_text(c.message)}</li>"
+            for c in getattr(gate_report, "checks", [])
+        )
+        extra_sections_html += (
+            '<div class="card"><div class="card-hd">'
+            f"<span>CI Regression Gate Verdict: {_safe_text(verdict)}</span></div>"
+            f'<div class="card-bd"><ul>{chk_items}</ul></div></div>'
+        )
     tag_options = "".join(
         f'<option value="{_safe_text(t)}">Tag: {_safe_text(t)}</option>'
         for t in sorted(all_tags)
@@ -351,6 +409,7 @@ def build_standalone_html_report(
     <div class="card-hd"><span>Score &amp; 95% CI Chart</span></div>
     <div class="card-bd">{svg_chart}</div>
   </div>
+  {extra_sections_html}
   <div class="card">
     <div class="card-hd">
       <span>Interactive Sample &amp; Triage Inspector</span>

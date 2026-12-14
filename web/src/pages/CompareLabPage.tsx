@@ -1,4 +1,4 @@
-import { AlertTriangle, BarChart3, Download } from "lucide-react";
+import { AlertTriangle, BarChart3, CheckCircle2, Download, ShieldCheck, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import {
@@ -19,8 +19,10 @@ import {
   StatusBadge,
 } from "../components/common";
 import type {
+  AblationResponse,
   CompareResponse,
   ExportTablesResponse,
+  GateResponse,
   PairwiseTriageFilter,
   ReceiptListItem,
   SampleTriageItem,
@@ -69,6 +71,17 @@ export function CompareLabPage() {
   const [loadingExportTables, setLoadingExportTables] = useState(false);
   const [downloadingFormat, setDownloadingFormat] = useState<"html" | "zip" | null>(null);
   const [bootstrapMode, setBootstrapMode] = useState<"auto" | "iid" | "cluster">("auto");
+  const [labMode, setLabMode] = useState<"compare" | "ablation">("compare");
+  const [ablationResult, setAblationResult] = useState<AblationResponse | null>(null);
+  const [gateDrawerOpen, setGateDrawerOpen] = useState(false);
+  const [gateRunning, setGateRunning] = useState(false);
+  const [gateResult, setGateResult] = useState<GateResponse | null>(null);
+  const [gateCandidateId, setGateCandidateId] = useState("");
+  const [gateMaxRegression, setGateMaxRegression] = useState("0.02");
+  const [gateMinScore, setGateMinScore] = useState("");
+  const [gateMaxHarm, setGateMaxHarm] = useState("0");
+  const [gateMaxCost, setGateMaxCost] = useState("");
+  const [gateAllowUnreportable, setGateAllowUnreportable] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -109,6 +122,15 @@ export function CompareLabPage() {
     setComparing(true);
     setError(null);
     try {
+      if (labMode === "ablation") {
+        const abl = await api.runAblation({
+          receipt_ids: selectedIds,
+          baseline_id: baselineId || selectedIds[0],
+          cluster_by: bootstrapMode === "iid" ? "none" : "auto",
+        });
+        setAblationResult(abl);
+        return;
+      }
       const res = await api.compareReceipts({
         receipt_ids: selectedIds,
         baseline_id: baselineId || selectedIds[0],
@@ -132,6 +154,37 @@ export function CompareLabPage() {
       setError(err instanceof Error ? err.message : "Comparison failed.");
     } finally {
       setComparing(false);
+    }
+  };
+
+  const openGateDrawer = () => {
+    const defaultCand =
+      selectedIds.find((id) => id !== baselineId) ?? selectedIds[0] ?? "";
+    setGateCandidateId(defaultCand);
+    setGateResult(null);
+    setGateDrawerOpen(true);
+  };
+
+  const executeGate = async () => {
+    const cand = gateCandidateId || selectedIds[0];
+    if (!cand) return;
+    setGateRunning(true);
+    setError(null);
+    try {
+      const res = await api.runGate({
+        candidate_id: cand,
+        baseline_id: baselineId && baselineId !== cand ? baselineId : null,
+        max_regression: Number.parseFloat(gateMaxRegression) || 0.02,
+        min_score: gateMinScore.trim() ? Number.parseFloat(gateMinScore) : null,
+        max_critical_harm: Number.parseInt(gateMaxHarm, 10) || 0,
+        max_cost_usd: gateMaxCost.trim() ? Number.parseFloat(gateMaxCost) : null,
+        allow_unreportable: gateAllowUnreportable,
+      });
+      setGateResult(res);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "CI Gate evaluation failed.");
+    } finally {
+      setGateRunning(false);
     }
   };
 
@@ -260,6 +313,38 @@ export function CompareLabPage() {
           <div
             className="inline-flex divide-x overflow-hidden rounded-md border"
             style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
+            role="tablist"
+            aria-label="Compare lab mode"
+          >
+            {(
+              [
+                { id: "compare", label: "Model Comparison" },
+                { id: "ablation", label: "Harness Ablation" },
+              ] as const
+            ).map((tab) => {
+              const active = labMode === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setLabMode(tab.id)}
+                  className="telemetry-transition text-ui-sm cursor-pointer px-3 py-2 font-medium"
+                  style={{
+                    backgroundColor: active ? "var(--bg-selected)" : "transparent",
+                    color: active ? "var(--accent-cyan)" : "var(--text-secondary)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+          <div
+            className="inline-flex divide-x overflow-hidden rounded-md border"
+            style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
             role="group"
             aria-label="Bootstrap mode"
           >
@@ -291,6 +376,16 @@ export function CompareLabPage() {
           <button
             type="button"
             disabled={selectedIds.length === 0}
+            onClick={openGateDrawer}
+            className="telemetry-transition text-ui-base inline-flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+            style={{ borderColor: "var(--accent-emerald)", color: "var(--accent-emerald)" }}
+          >
+            <ShieldCheck className="h-4 w-4" />
+            Run CI Gate
+          </button>
+          <button
+            type="button"
+            disabled={selectedIds.length === 0}
             onClick={() => void openExportPack()}
             className="telemetry-transition text-ui-base inline-flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
             style={{ borderColor: "var(--accent-cyan)", color: "var(--accent-cyan)" }}
@@ -305,7 +400,11 @@ export function CompareLabPage() {
             className="telemetry-transition text-ui-base cursor-pointer rounded-md px-4 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
             style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
           >
-            {comparing ? "Computing statistics..." : `Compare selected (${selectedIds.length})`}
+            {comparing
+              ? "Computing statistics..."
+              : labMode === "ablation"
+                ? `Run ablation (${selectedIds.length})`
+                : `Compare selected (${selectedIds.length})`}
           </button>
         </div>
       </div>
@@ -462,7 +561,108 @@ export function CompareLabPage() {
         )}
       </Card>
 
-      {comparison && (
+      {labMode === "ablation" && ablationResult && (
+        <div className="space-y-4">
+          {!ablationResult.model_locked && (
+            <div
+              role="alert"
+              className="flex items-start gap-3 rounded-md border p-4 text-[13px]"
+              style={{
+                borderColor: "var(--accent-rose)",
+                backgroundColor: "rgba(244, 63, 94, 0.08)",
+                color: "var(--accent-rose)",
+              }}
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <p className="font-semibold">
+                  Mixed-Model Confounder Detected ({ablationResult.model_ids.join(", ")})
+                </p>
+                <p className="mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                  {ablationResult.warnings[0] ??
+                    "Selected arms span multiple model IDs; harness factor attribution is confounded."}
+                </p>
+              </div>
+            </div>
+          )}
+
+          <Card
+            title={`Harness Ablation Matrix (${ablationResult.metric})`}
+            subtitle={`Varying factors: ${ablationResult.varying_factors.join(", ") || "none"} | Model locked: ${ablationResult.model_locked ? "Yes" : "No"}`}
+            padding="none"
+          >
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-[13px]">
+                <thead>
+                  <tr className="border-b" style={{ borderColor: "var(--border-subtle)" }}>
+                    <th className="px-4 py-2.5 text-left font-medium">Arm</th>
+                    <th className="px-4 py-2.5 text-left font-medium">Varying Factors</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Score</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Delta (95% CI)</th>
+                    <th className="px-4 py-2.5 text-right font-medium">p (BH-FDR)</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Cost Delta</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Latency Delta</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Score/USD</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+                  {ablationResult.rows.map((row) => {
+                    const factorText =
+                      Object.entries(row.varying_values)
+                        .map(([k, v]) => `${k}=${String(v)}`)
+                        .join(", ") || "baseline";
+                    const deltaText =
+                      row.delta_vs_baseline != null
+                        ? `${row.delta_vs_baseline >= 0 ? "+" : ""}${(row.delta_vs_baseline * 100).toFixed(2)}%`
+                        : "Baseline";
+                    const ciText =
+                      row.delta_ci_low != null && row.delta_ci_high != null
+                        ? ` [${(row.delta_ci_low * 100).toFixed(1)}%, ${(row.delta_ci_high * 100).toFixed(1)}%]`
+                        : "";
+                    return (
+                      <tr key={row.receipt_id}>
+                        <td className="font-mono-num px-4 py-3 font-medium">
+                          {row.receipt_id}
+                        </td>
+                        <td className="font-mono-num px-4 py-3" style={{ color: "var(--text-secondary)" }}>
+                          {factorText}
+                        </td>
+                        <td className="font-mono-num px-4 py-3 text-right">
+                          {formatMetric(row.score)}
+                        </td>
+                        <td className="font-mono-num px-4 py-3 text-right">
+                          {deltaText}
+                          {ciText}
+                        </td>
+                        <td className="font-mono-num px-4 py-3 text-right">
+                          {row.p_adj_bh != null ? row.p_adj_bh.toFixed(4) : "N/A"}
+                        </td>
+                        <td className="font-mono-num px-4 py-3 text-right">
+                          {row.cost_delta_usd != null
+                            ? `${row.cost_delta_usd >= 0 ? "+" : ""}${formatUsd(row.cost_delta_usd)}`
+                            : "N/A"}
+                        </td>
+                        <td className="font-mono-num px-4 py-3 text-right">
+                          {row.latency_delta_ms != null
+                            ? `${row.latency_delta_ms >= 0 ? "+" : ""}${row.latency_delta_ms.toFixed(1)} ms`
+                            : "N/A"}
+                        </td>
+                        <td className="font-mono-num px-4 py-3 text-right">
+                          {row.score_delta_per_dollar != null
+                            ? row.score_delta_per_dollar.toFixed(2)
+                            : "N/A"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {labMode === "compare" && comparison && (
         <>
           {comparison.runs.some((r) => r.safety_gate_passed === false) && (
             <div
@@ -842,6 +1042,132 @@ export function CompareLabPage() {
           ))}
         </>
       )}
+
+      <SlideDrawer
+        open={gateDrawerOpen}
+        onClose={() => setGateDrawerOpen(false)}
+        title="Automated CI Regression Gate"
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="text-ui-sm block space-y-1">
+              <span style={{ color: "var(--text-secondary)" }}>Candidate receipt</span>
+              <select
+                value={gateCandidateId}
+                onChange={(e) => setGateCandidateId(e.target.value)}
+                className="input-control w-full px-3 py-2"
+              >
+                {selectedIds.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="text-ui-sm block space-y-1">
+              <span style={{ color: "var(--text-secondary)" }}>Max regression</span>
+              <input
+                value={gateMaxRegression}
+                onChange={(e) => setGateMaxRegression(e.target.value)}
+                className="input-control font-mono-num w-full px-3 py-2"
+              />
+            </label>
+            <label className="text-ui-sm block space-y-1">
+              <span style={{ color: "var(--text-secondary)" }}>Min score floor (optional)</span>
+              <input
+                value={gateMinScore}
+                onChange={(e) => setGateMinScore(e.target.value)}
+                placeholder="e.g. 0.75"
+                className="input-control font-mono-num w-full px-3 py-2"
+              />
+            </label>
+            <label className="text-ui-sm block space-y-1">
+              <span style={{ color: "var(--text-secondary)" }}>Max critical harm</span>
+              <input
+                value={gateMaxHarm}
+                onChange={(e) => setGateMaxHarm(e.target.value)}
+                className="input-control font-mono-num w-full px-3 py-2"
+              />
+            </label>
+            <label className="text-ui-sm block space-y-1">
+              <span style={{ color: "var(--text-secondary)" }}>Max cost USD (optional)</span>
+              <input
+                value={gateMaxCost}
+                onChange={(e) => setGateMaxCost(e.target.value)}
+                placeholder="e.g. 5.00"
+                className="input-control font-mono-num w-full px-3 py-2"
+              />
+            </label>
+            <label className="text-ui-sm flex items-center gap-2 pt-5">
+              <input
+                type="checkbox"
+                checked={gateAllowUnreportable}
+                onChange={(e) => setGateAllowUnreportable(e.target.checked)}
+                className="h-4 w-4 accent-[var(--accent-cyan)]"
+              />
+              <span>Allow unreportable receipts</span>
+            </label>
+          </div>
+
+          <button
+            type="button"
+            disabled={gateRunning || !gateCandidateId}
+            onClick={() => void executeGate()}
+            className="telemetry-transition text-ui-base inline-flex cursor-pointer items-center gap-2 rounded-md px-4 py-2 font-semibold hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            style={{ backgroundColor: "var(--accent-cyan)", color: "var(--text-inverse)" }}
+          >
+            <ShieldCheck className="h-4 w-4" />
+            {gateRunning ? "Evaluating 5 checks..." : "Evaluate CI Gate"}
+          </button>
+
+          {gateResult && (
+            <div className="space-y-4">
+              <div
+                className="flex items-center justify-between rounded-md border p-3.5 text-[14px] font-semibold"
+                style={{
+                  borderColor: gateResult.passed ? "var(--accent-emerald)" : "var(--accent-rose)",
+                  color: gateResult.passed ? "var(--accent-emerald)" : "var(--accent-rose)",
+                }}
+              >
+                <span>
+                  Verdict: {gateResult.passed ? "PASS" : "FAIL"} (exit {gateResult.exit_code})
+                </span>
+                <span className="font-mono-num text-[13px]">{gateResult.metric}</span>
+              </div>
+
+              <div className="divide-y rounded-md border" style={{ borderColor: "var(--border-subtle)" }}>
+                {gateResult.checks.map((chk) => (
+                  <div key={chk.name} className="flex items-start gap-2.5 p-3 text-[13px]">
+                    {chk.passed ? (
+                      <CheckCircle2
+                        className="mt-0.5 h-4 w-4 shrink-0"
+                        style={{ color: "var(--accent-emerald)" }}
+                      />
+                    ) : (
+                      <XCircle
+                        className="mt-0.5 h-4 w-4 shrink-0"
+                        style={{ color: "var(--accent-rose)" }}
+                      />
+                    )}
+                    <div>
+                      <p className="font-mono-num font-semibold">{chk.name}</p>
+                      <p style={{ color: "var(--text-secondary)" }}>{chk.message}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-ui-sm font-medium">CLI Reproduction Command</span>
+                  <CopyButton value={gateResult.cli_command} label="Copy CLI" />
+                </div>
+                <CodeBlock code={gateResult.cli_command} title="CI Gate CLI" />
+              </div>
+            </div>
+          )}
+        </div>
+      </SlideDrawer>
 
       <SlideDrawer
         open={exportDrawerOpen}

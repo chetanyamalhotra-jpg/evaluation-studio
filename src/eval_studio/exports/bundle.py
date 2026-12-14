@@ -9,7 +9,7 @@ import zipfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from eval_studio.cache.triage_store import TriageStore
 from eval_studio.exports.html_report import build_standalone_html_report
@@ -41,6 +41,8 @@ def build_reproducibility_bundle(
     triage_store: TriageStore | None = None,
     cluster_by: str | None = None,
     bootstrap_mode: Literal["auto", "iid", "cluster"] = "auto",
+    ablation_mode: bool = False,
+    gate_report: Any | None = None,
 ) -> bytes:
     """Create a tamper-verifiable OSF reproducibility .zip archive with BUNDLE_SHA256SUMS.txt."""
     loaded, excluded_ids, warnings = load_receipts_for_export(
@@ -54,6 +56,8 @@ def build_reproducibility_bundle(
         include_unreportable=include_unreportable,
         cluster_by=cluster_by,
         bootstrap_mode=bootstrap_mode,
+        ablation_mode=ablation_mode,
+        gate_report=gate_report,
     )
     html_report = build_standalone_html_report(
         receipt_dirs,
@@ -63,6 +67,8 @@ def build_reproducibility_bundle(
         triage_store=triage_store,
         cluster_by=cluster_by,
         bootstrap_mode=bootstrap_mode,
+        ablation_mode=ablation_mode,
+        gate_report=gate_report,
     )
     store = triage_store or TriageStore()
     receipt_ids = [b.receipt_id for b in loaded]

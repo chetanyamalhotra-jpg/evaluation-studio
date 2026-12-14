@@ -1,7 +1,10 @@
 import type {
+  AblationRequest,
+  AblationResponse,
   BudgetExceededEvent,
   ByokPresetsResponse,
   ByokStatusResponse,
+  ByopFetchResponse,
   CalibrateRequest,
   CalibrateResponse,
   CompareRequest,
@@ -11,6 +14,8 @@ import type {
   DeleteKeyResponse,
   ExportDeliverableRequest,
   ExportTablesResponse,
+  GateRequest,
+  GateResponse,
   HealthResponse,
   KeyDeleteStorage,
   LocalDiscoveryResponse,
@@ -527,6 +532,12 @@ export const api = {
       signal
     ),
 
+  fetchPaper: (identifier: string) =>
+    request<ByopFetchResponse>("/api/byop/fetch", {
+      method: "POST",
+      body: JSON.stringify({ identifier }),
+    }),
+
   compilePaper: (payload: PaperCompileRequest) =>
     request<PaperCompileResponse>("/api/byop/compile", {
       method: "POST",
@@ -722,6 +733,18 @@ export const api = {
 
   compareReceipts: (payload: CompareRequest) =>
     request<CompareResponse>("/api/receipts/compare", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  runAblation: (payload: AblationRequest) =>
+    request<AblationResponse>("/api/receipts/ablation", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  runGate: (payload: GateRequest) =>
+    request<GateResponse>("/api/receipts/gate", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

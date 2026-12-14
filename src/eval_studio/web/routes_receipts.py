@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from eval_studio.cache.triage_store import TriageStore
 from eval_studio.core.execution import validate_filter_names
+from eval_studio.core.gate import GatePolicy, evaluate_gate
 from eval_studio.core.runner import build_judge_from_args, rescore_receipt
 from eval_studio.core.schema import FilterEnsembleSpec, ScoredSample, TaskSpec
 from eval_studio.gateway.secrets import redact_secrets
@@ -22,6 +23,7 @@ from eval_studio.receipts.triage import (
     stream_filtered_samples,
 )
 from eval_studio.receipts.verify import verify_receipt
+from eval_studio.stats.ablation import AblationArmInput, compute_harness_ablation
 from eval_studio.stats.aggregation import mcnemar_test
 from eval_studio.stats.inference import (
     apply_multiplicity_correction,
@@ -35,11 +37,17 @@ from eval_studio.tasks.loader import load_task_spec
 from eval_studio.tasks.slice_export import export_slice_as_byot_task
 from eval_studio.web.routes_runs import launch_background_run
 from eval_studio.web.schemas import (
+    AblationRequest,
+    AblationResponse,
+    AblationRowSchema,
     CategoryBreakdownEntry,
     CompareMetricEntry,
     CompareRequest,
     CompareResponse,
     CompareRunSummary,
+    GateCheckSchema,
+    GateRequest,
+    GateResponse,
     InterJudgeAgreementSummary,
     ItemDiff,
     McNemarSummary,
@@ -598,6 +606,128 @@ def compare_receipts_endpoint(
         runs=runs_out,
         pairwise=pairwise_out,
         category_breakdown=category_breakdown,
+    )
+
+
+@router.post("/ablation", response_model=AblationResponse)
+def run_ablation_endpoint(
+    payload: AblationRequest,
+    state: StateDep,
+) -> AblationResponse:
+    """Compute controlled harness ablation deltas, varying factors, and efficiency lift."""
+    arms: list[AblationArmInput] = []
+    for rid in payload.receipt_ids:
+        rdir = _resolve_receipt_dir(rid, state)
+        manifest, samples = _load_manifest_and_samples(rdir)
+        arms.append(AblationArmInput(receipt_id=rid, manifest=manifest, samples=samples))
+
+    res = compute_harness_ablation(
+        arms,
+        baseline_id=payload.baseline_id,
+        metric=payload.metric,
+        cluster_by=payload.cluster_by,
+    )
+    return AblationResponse(
+        metric=res.metric,
+        baseline_id=res.baseline_id,
+        model_locked=res.model_locked,
+        model_ids=res.model_ids,
+        varying_factors=res.varying_factors,
+        cluster_by=res.cluster_by,
+        n_clusters=res.n_clusters,
+        bootstrap_mode=res.bootstrap_mode,
+        warnings=res.warnings,
+        rows=[
+            AblationRowSchema(
+                receipt_id=r.receipt_id,
+                run_id=r.run_id,
+                model_id=r.model_id,
+                is_baseline=r.is_baseline,
+                harness_config=r.harness_config,
+                varying_values=r.varying_values,
+                n_samples=r.n_samples,
+                score=r.score,
+                delta_vs_baseline=r.delta_vs_baseline,
+                delta_ci_low=r.delta_ci_low,
+                delta_ci_high=r.delta_ci_high,
+                p_value_raw=r.p_value_raw,
+                p_adj_bh=r.p_adj_bh,
+                unresolved=r.unresolved,
+                total_cost_usd=r.total_cost_usd,
+                cost_delta_usd=r.cost_delta_usd,
+                median_latency_ms=r.median_latency_ms,
+                latency_delta_ms=r.latency_delta_ms,
+                total_tokens=r.total_tokens,
+                tokens_delta=r.tokens_delta,
+                score_delta_per_dollar=r.score_delta_per_dollar,
+                score_delta_per_1k_tokens=r.score_delta_per_1k_tokens,
+                safety_gate_passed=r.safety_gate_passed,
+                critical_harm_count=r.critical_harm_count,
+                reportable=r.reportable,
+            )
+            for r in res.rows
+        ],
+    )
+
+
+@router.post("/gate", response_model=GateResponse)
+def run_gate_endpoint(
+    payload: GateRequest,
+    state: StateDep,
+) -> GateResponse:
+    """Evaluate the 5-check CI regression gate on a candidate receipt."""
+    cand_dir = _resolve_receipt_dir(payload.candidate_id, state)
+    base_dir = _resolve_receipt_dir(payload.baseline_id, state) if payload.baseline_id else None
+    policy = GatePolicy(
+        metric=payload.metric,
+        min_score=payload.min_score,
+        max_regression=payload.max_regression,
+        alpha=payload.alpha,
+        require_stat_sig=payload.require_stat_sig,
+        cluster_by=payload.cluster_by,
+        max_critical_harm=payload.max_critical_harm,
+        max_cost_usd=payload.max_cost_usd,
+        max_p95_latency_ms=payload.max_p95_latency_ms,
+        allow_unreportable=payload.allow_unreportable,
+    )
+    rep = evaluate_gate(cand_dir, baseline_dir=base_dir, policy=policy)
+    cli_parts = [
+        "eval-studio",
+        "gate",
+        "--candidate",
+        f"receipts/{payload.candidate_id}",
+    ]
+    if payload.baseline_id:
+        cli_parts.extend(["--baseline", f"receipts/{payload.baseline_id}"])
+    cli_parts.extend(["--metric", rep.metric, "--max-regression", str(payload.max_regression)])
+    if payload.min_score is not None:
+        cli_parts.extend(["--min-score", str(payload.min_score)])
+    cli_parts.extend(["--max-critical-harm", str(payload.max_critical_harm)])
+    if payload.max_cost_usd is not None:
+        cli_parts.extend(["--max-cost-usd", str(payload.max_cost_usd)])
+    if payload.max_p95_latency_ms is not None:
+        cli_parts.extend(["--max-p95-latency-ms", str(payload.max_p95_latency_ms)])
+    if payload.allow_unreportable:
+        cli_parts.append("--allow-unreportable")
+
+    return GateResponse(
+        passed=rep.passed,
+        exit_code=rep.exit_code,
+        candidate_id=rep.candidate_id,
+        baseline_id=rep.baseline_id,
+        metric=rep.metric,
+        checks=[
+            GateCheckSchema(
+                name=c.name,
+                passed=c.passed,
+                severity=c.severity,
+                message=redact_secrets(c.message),
+                details=c.details,
+            )
+            for c in rep.checks
+        ],
+        summary=rep.summary,
+        cli_command=redact_secrets(" ".join(cli_parts)),
     )
 
 

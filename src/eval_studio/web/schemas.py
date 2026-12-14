@@ -310,6 +310,42 @@ class ByopUploadResponse(BaseModel):
     preview_text: str
 
 
+class PaperTableSchema(BaseModel):
+    """Structured table extracted from a Markdown, PDF, or remote paper."""
+
+    table_id: str
+    caption: str = ""
+    headers: list[str] = Field(default_factory=list)
+    rows: list[list[str]] = Field(default_factory=list)
+    page: int = 1
+    markdown: str = ""
+
+
+class ByopFetchRequest(BaseModel):
+    """Request to safely fetch a paper by arXiv, PMID, or PMCID identifier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    identifier: str = Field(min_length=1)
+
+
+class ByopFetchResponse(BaseModel):
+    """Normalized metadata, saved workspace path, and tables from a fetched paper."""
+
+    paper_id: str
+    source: str
+    title: str
+    authors: list[str] = Field(default_factory=list)
+    year: int | None = None
+    venue: str = ""
+    doi: str = ""
+    saved_path: str
+    tables: list[PaperTableSchema] = Field(default_factory=list)
+    full_text_available: bool = True
+    abstract_only: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
 class ByopCompileRequest(BaseModel):
     """Request to run Stage 1 extraction + Stage 2 verification on a paper."""
 
@@ -318,6 +354,7 @@ class ByopCompileRequest(BaseModel):
     paper_path: str = Field(min_length=1)
     suite_name: str = Field(min_length=1)
     mode: Literal["heuristic", "mock", "http-byok"] = "heuristic"
+    extraction_mode: Literal["mode_a", "mode_b"] = "mode_a"
     extractor_model: str | None = None
     extractor_base_url: str | None = None
     verifier_model: str | None = None
@@ -340,6 +377,11 @@ class ByopCompileResponse(BaseModel):
     suite_name: str
     extractor_model: str
     verifier_model: str
+    extraction_mode: str = "mode_a"
+    tables_count: int = 0
+    tables: list[PaperTableSchema] = Field(default_factory=list)
+    category_counts: dict[str, int] = Field(default_factory=dict)
+    cluster_id: str | None = None
     approved_items: list[dict[str, Any]]
     rejected_items: list[ByopRejectedItem]
 
@@ -1100,3 +1142,106 @@ class TaskImportResponse(BaseModel):
     source: str
     output_type: str
     metrics: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Sprint 4: Harness Ablation & CI Regression Gate (/api/receipts/*)
+# ---------------------------------------------------------------------------
+
+
+class AblationRequest(BaseModel):
+    """Request for controlled harness ablation analysis across saved receipts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    receipt_ids: list[str] = Field(min_length=1)
+    baseline_id: str | None = None
+    metric: str | None = None
+    cluster_by: str = "auto"
+
+
+class AblationRowSchema(BaseModel):
+    """Single arm row in the harness ablation matrix."""
+
+    receipt_id: str
+    run_id: str
+    model_id: str
+    is_baseline: bool
+    harness_config: dict[str, Any]
+    varying_values: dict[str, Any]
+    n_samples: int
+    score: float
+    delta_vs_baseline: float | None = None
+    delta_ci_low: float | None = None
+    delta_ci_high: float | None = None
+    p_value_raw: float | None = None
+    p_adj_bh: float | None = None
+    unresolved: bool = False
+    total_cost_usd: float = 0.0
+    cost_delta_usd: float | None = None
+    median_latency_ms: float | None = None
+    latency_delta_ms: float | None = None
+    total_tokens: int = 0
+    tokens_delta: int | None = None
+    score_delta_per_dollar: float | None = None
+    score_delta_per_1k_tokens: float | None = None
+    safety_gate_passed: bool = True
+    critical_harm_count: int = 0
+    reportable: bool = True
+
+
+class AblationResponse(BaseModel):
+    """Controlled harness ablation response."""
+
+    metric: str
+    baseline_id: str
+    model_locked: bool
+    model_ids: list[str]
+    varying_factors: list[str]
+    cluster_by: str | None = None
+    n_clusters: int | None = None
+    bootstrap_mode: Literal["iid", "cluster"] = "iid"
+    warnings: list[str] = Field(default_factory=list)
+    rows: list[AblationRowSchema] = Field(default_factory=list)
+
+
+class GateRequest(BaseModel):
+    """Request to evaluate the 5-check CI regression gate on a candidate receipt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    candidate_id: str = Field(min_length=1)
+    baseline_id: str | None = None
+    metric: str | None = None
+    min_score: float | None = None
+    max_regression: float = Field(default=0.02, ge=0.0)
+    alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
+    require_stat_sig: bool = True
+    cluster_by: str = "auto"
+    max_critical_harm: int = Field(default=0, ge=0)
+    max_cost_usd: float | None = Field(default=None, ge=0.0)
+    max_p95_latency_ms: float | None = Field(default=None, ge=0.0)
+    allow_unreportable: bool = False
+
+
+class GateCheckSchema(BaseModel):
+    """Outcome of a single CI gate check."""
+
+    name: str
+    passed: bool
+    severity: str
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class GateResponse(BaseModel):
+    """CI regression gate verdict and reproducible CLI command."""
+
+    passed: bool
+    exit_code: int
+    candidate_id: str
+    baseline_id: str | None = None
+    metric: str
+    checks: list[GateCheckSchema] = Field(default_factory=list)
+    summary: dict[str, Any] = Field(default_factory=dict)
+    cli_command: str = ""

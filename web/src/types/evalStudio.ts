@@ -363,11 +363,42 @@ export type PaperItemCategory =
   | "claim"
   | "method"
   | "limitation"
+  | "claim_veracity"
+  | "cohort_denominator"
+  | "limitation_caveat"
+  | "overclaiming_trap"
   | (string & {});
+
+export type PaperExtractionMode = "mode_a" | "mode_b";
+
+export interface PaperTableSchema {
+  table_id: string;
+  caption: string;
+  headers: string[];
+  rows: string[][];
+  page: number;
+  markdown: string;
+}
+
+export interface ByopFetchResponse {
+  paper_id: string;
+  source: string;
+  title: string;
+  authors: string[];
+  year: number | null;
+  venue: string;
+  doi: string;
+  saved_path: string;
+  tables: PaperTableSchema[];
+  full_text_available: boolean;
+  abstract_only: boolean;
+  warnings: string[];
+}
 
 export interface Citation {
   page: number;
   section: string;
+  table_id?: string | null;
   quote: string;
 }
 
@@ -435,6 +466,7 @@ export interface PaperCompileRequest {
   paper_path: string;
   suite_name: string;
   mode: PaperCompileMode;
+  extraction_mode?: PaperExtractionMode;
   extractor_model?: string;
   extractor_base_url?: string;
   verifier_model?: string;
@@ -449,6 +481,11 @@ export interface PaperCompileResponse {
   suite_name: string;
   extractor_model: string;
   verifier_model: string;
+  extraction_mode?: string;
+  tables_count?: number;
+  tables?: PaperTableSchema[];
+  category_counts?: Record<string, number>;
+  cluster_id?: string | null;
   approved_items: ExtractedItem[];
   rejected_items: RejectedItemEntry[];
 }
@@ -1212,4 +1249,86 @@ export interface ExportTablesResponse {
   included_receipt_ids: string[];
   excluded_unreportable_ids: string[];
   primary_metric: string;
+}
+
+export interface AblationRequest {
+  receipt_ids: string[];
+  baseline_id?: string | null;
+  metric?: string | null;
+  cluster_by?: string;
+}
+
+export interface AblationRow {
+  receipt_id: string;
+  run_id: string;
+  model_id: string;
+  is_baseline: boolean;
+  harness_config: Record<string, unknown>;
+  varying_values: Record<string, unknown>;
+  n_samples: number;
+  score: number;
+  delta_vs_baseline?: number | null;
+  delta_ci_low?: number | null;
+  delta_ci_high?: number | null;
+  p_value_raw?: number | null;
+  p_adj_bh?: number | null;
+  unresolved: boolean;
+  total_cost_usd: number;
+  cost_delta_usd?: number | null;
+  median_latency_ms?: number | null;
+  latency_delta_ms?: number | null;
+  total_tokens: number;
+  tokens_delta?: number | null;
+  score_delta_per_dollar?: number | null;
+  score_delta_per_1k_tokens?: number | null;
+  safety_gate_passed: boolean;
+  critical_harm_count: number;
+  reportable: boolean;
+}
+
+export interface AblationResponse {
+  metric: string;
+  baseline_id: string;
+  model_locked: boolean;
+  model_ids: string[];
+  varying_factors: string[];
+  cluster_by?: string | null;
+  n_clusters?: number | null;
+  bootstrap_mode: "iid" | "cluster";
+  warnings: string[];
+  rows: AblationRow[];
+}
+
+export interface GateRequest {
+  candidate_id: string;
+  baseline_id?: string | null;
+  metric?: string | null;
+  min_score?: number | null;
+  max_regression?: number;
+  alpha?: number;
+  require_stat_sig?: boolean;
+  cluster_by?: string;
+  max_critical_harm?: number;
+  max_cost_usd?: number | null;
+  max_p95_latency_ms?: number | null;
+  allow_unreportable?: boolean;
+}
+
+export interface GateCheck {
+  name: string;
+  passed: boolean;
+  severity: string;
+  message: string;
+  details: Record<string, unknown>;
+}
+
+export interface GateResponse {
+  passed: boolean;
+  exit_code: number;
+  candidate_id: string;
+  baseline_id?: string | null;
+  metric: string;
+  checks: GateCheck[];
+  summary: Record<string, unknown>;
+  cli_command: string;
 }

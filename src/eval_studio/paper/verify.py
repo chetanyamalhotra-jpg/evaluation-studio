@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from eval_studio.core.schema import EvalRequest, OutputType
 from eval_studio.gateway.base import InferenceGateway
-from eval_studio.paper.schema import ExtractedItem, VerificationStatus
+from eval_studio.paper.schema import ExtractedItem, PaperTable, VerificationStatus
 
 _DANGLING_REF_RE = re.compile(
     r"\b(?:as shown in (?:fig(?:ure)?|table)|see (?:fig(?:ure)?|table)\s*\d+|"
@@ -58,20 +58,60 @@ class AnswerabilityVerifier:
         item: ExtractedItem,
         *,
         source_text: str | None = None,
+        tables: list[PaperTable] | None = None,
+        extraction_mode: str = "mode_a",
     ) -> VerificationOutcome:
         """Run structural, citation-grounding, and optional LLM verifier checks."""
         reasons: list[str] = []
 
+        def _quote_in_tables(quote: str) -> bool:
+            if not tables:
+                return False
+            q_norm = " ".join(quote.split())
+            for tbl in tables:
+                if quote in tbl.markdown or q_norm in " ".join(tbl.markdown.split()):
+                    return True
+                for cell in tbl.headers:
+                    if quote in cell or q_norm in " ".join(cell.split()):
+                        return True
+                for row in tbl.rows:
+                    joined = " | ".join(row)
+                    if quote in joined or q_norm in " ".join(joined.split()):
+                        return True
+                    if any(quote in cell or q_norm in " ".join(cell.split()) for cell in row):
+                        return True
+            return False
+
         if not item.citations:
             reasons.append("Missing mandatory page/section citation.")
         else:
+            norm_source = " ".join(source_text.split()) if source_text is not None else None
             for cite in item.citations:
                 if cite.page < 1 or not cite.section.strip() or not cite.quote.strip():
                     reasons.append("Incomplete citation metadata (page/section/quote required).")
-                elif source_text is not None and cite.quote not in source_text:
-                    reasons.append(
-                        f"Citation quote not found verbatim in source paper: '{cite.quote[:40]}'"
+                elif source_text is not None or tables:
+                    q_norm = " ".join(cite.quote.split())
+                    in_text = source_text is not None and (
+                        cite.quote in source_text
+                        or (norm_source is not None and q_norm in norm_source)
                     )
+                    in_tbl = _quote_in_tables(cite.quote)
+                    if not in_text and not in_tbl:
+                        reasons.append(
+                            "Citation quote not found verbatim in source paper: "
+                            f"'{cite.quote[:40]}'"
+                        )
+
+        if extraction_mode == "mode_b" and item.citations and item.question.strip():
+            q_tokens = set(re.findall(r"[a-z0-9]+", item.question.casefold()))
+            if len(q_tokens) >= 6:
+                for cite in item.citations:
+                    c_tokens = set(re.findall(r"[a-z0-9]+", cite.quote.casefold()))
+                    if c_tokens and (len(q_tokens & c_tokens) / len(q_tokens)) > 0.85:
+                        reasons.append(
+                            "Mode B rejected trivial near-verbatim copy-paste recall question."
+                        )
+                        break
 
         ref = item.reference_answer.strip()
         ref_core = ref.rstrip(".!?,;:")

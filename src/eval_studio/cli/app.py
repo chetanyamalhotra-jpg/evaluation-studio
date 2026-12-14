@@ -646,7 +646,23 @@ def cmd_calibrate(
 
 @app.command("compile-paper")
 def cmd_compile_paper(
-    paper: Annotated[Path, typer.Argument(help="Path to a PDF or Markdown scientific paper.")],
+    paper: Annotated[
+        Path | None, typer.Argument(help="Path to a PDF or Markdown scientific paper.")
+    ] = None,
+    source: Annotated[
+        str | None,
+        typer.Option(
+            "--source",
+            help="Paper path or identifier (arxiv:<id>, pmid:<id>, pmcid:<id>).",
+        ),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode",
+            help="Extraction mode: mode_a (comprehension) or mode_b (claims/tables).",
+        ),
+    ] = "mode_a",
     output: Annotated[
         Path,
         typer.Option("--out", "--output", "-o", help="Output compiled suite (.yaml or .json)."),
@@ -674,6 +690,43 @@ def cmd_compile_paper(
 ) -> None:
     """Run two-stage BYOP extraction, answerability verification, and SHA-256 locking."""
     try:
+        from eval_studio.paper.fetch import fetch_paper_by_id
+
+        mode_norm = mode.strip().lower()
+        if mode_norm not in {"mode_a", "mode_b"}:
+            console.print(
+                f"[bold red]ERROR:[/bold red] Invalid --mode {mode!r}; expected mode_a or mode_b."
+            )
+            raise typer.Exit(code=2)
+
+        resolved_paper_id: str | None = None
+        source_spec = source.strip() if source else None
+        if source_spec and (
+            source_spec.lower().startswith("arxiv:")
+            or source_spec.lower().startswith("pmid:")
+            or source_spec.lower().startswith("pmcid:")
+        ):
+            fetched = fetch_paper_by_id(source_spec)
+            resolved_paper_id = fetched.paper_id
+            output.parent.mkdir(parents=True, exist_ok=True)
+            safe_stem = fetched.paper_id.replace(":", "_").replace("/", "_")
+            paper_path = output.parent / f"{safe_stem}.md"
+            paper_path.write_text(fetched.markdown, encoding="utf-8")
+            if fetched.abstract_only:
+                console.print(
+                    "[bold yellow]NOTICE:[/bold yellow] Remote source returned abstract only "
+                    f"({fetched.paper_id})."
+                )
+        elif source_spec:
+            paper_path = Path(source_spec)
+        elif paper is not None:
+            paper_path = paper
+        else:
+            console.print(
+                "[bold red]ERROR:[/bold red] Provide a paper file path or --source identifier."
+            )
+            raise typer.Exit(code=2)
+
         extractor_gw: InferenceGateway | None = None
         verifier_gw: InferenceGateway | None = None
 
@@ -695,13 +748,21 @@ def cmd_compile_paper(
                 )
 
         extractor = PaperExtractor(extractor_model=extractor_model, gateway=extractor_gw)
-        candidates = extractor.extract_from_path(paper)
+        extraction_mode_lit: Literal["mode_a", "mode_b"] = (
+            "mode_b" if mode_norm == "mode_b" else "mode_a"
+        )
+        candidates = extractor.extract_from_path(
+            paper_path,
+            extraction_mode=extraction_mode_lit,
+            paper_id=resolved_paper_id,
+        )
         suite = compile_paper(
-            paper,
+            paper_path,
             items=candidates,
-            suite_name=f"byop_{paper.stem}",
+            suite_name=f"byop_{paper_path.stem}",
             extractor_model=extractor_model,
             verifier_model=verifier_model,
+            extraction_mode=mode_norm,
             verifier_gateway=verifier_gw,
         )
         if not suite.items:
@@ -1285,6 +1346,244 @@ def cmd_triage_export_slice(
     except Exception as exc:
         console.print(f"[bold red]ERROR:[/bold red] {escape(redact_secrets(str(exc)))}")
         raise typer.Exit(code=1) from None
+
+
+@app.command("ablate")
+def cmd_ablate(
+    task: Annotated[Path, typer.Option("--task", help="Path to BYOT task YAML.")],
+    output: Annotated[
+        Path, typer.Option("--output", "-o", help="Root directory for ablation arm receipts.")
+    ] = Path("receipts/ablation"),
+    model: Annotated[
+        str, typer.Option("--model", help="Locked target model backend (mock, http-byok).")
+    ] = "mock",
+    model_id: Annotated[
+        str | None, typer.Option("--model-id", help="Locked target model ID.")
+    ] = None,
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="Optional HTTP base URL.")
+    ] = None,
+    thinking: Annotated[
+        str, typer.Option("--thinking", help="Comma-separated enable_thinking values (false,true).")
+    ] = "false",
+    reasoning_effort: Annotated[
+        str | None,
+        typer.Option("--reasoning-effort", help="Comma-separated reasoning_effort values."),
+    ] = None,
+    filters: Annotated[
+        str,
+        typer.Option(
+            "--filters",
+            help="Comma-separated filter presets (e.g. none,clinical_normalize).",
+        ),
+    ] = "none",
+    few_shot: Annotated[
+        str, typer.Option("--few-shot", help="Comma-separated few-shot counts (e.g. 0,3).")
+    ] = "0",
+    max_cost_usd: Annotated[
+        float, typer.Option("--max-cost-usd", help="Shared USD budget cap across all arms.")
+    ] = 5.0,
+    metric: Annotated[
+        str | None, typer.Option("--metric", help="Primary metric for ablation comparison.")
+    ] = None,
+) -> None:
+    """Run a controlled harness ablation sweep under a single locked model and budget cap."""
+    import itertools
+    import json
+
+    from eval_studio.receipts.manifest import ReceiptManifest
+    from eval_studio.stats.ablation import AblationArmInput, compute_harness_ablation
+
+    try:
+        thinking_vals = [
+            v.strip().lower() in {"1", "true", "yes"}
+            for v in thinking.split(",")
+            if v.strip()
+        ]
+        effort_vals: list[str | None] = (
+            [v.strip() for v in reasoning_effort.split(",") if v.strip()]
+            if reasoning_effort
+            else [None]
+        )
+        filter_vals = [v.strip() for v in filters.split(",") if v.strip()] or ["none"]
+        few_shot_vals = [int(v.strip()) for v in few_shot.split(",") if v.strip()] or [0]
+
+        combos = list(itertools.product(thinking_vals, effort_vals, filter_vals, few_shot_vals))
+        remaining_budget = float(max_cost_usd)
+        arms: list[AblationArmInput] = []
+
+        for idx, (thk, eff, flt, fs) in enumerate(combos, start=1):
+            if remaining_budget <= 0:
+                console.print(
+                    "[bold yellow]BUDGET CAP:[/bold yellow] Stopping ablation sweep; "
+                    "shared --max-cost-usd exhausted."
+                )
+                break
+            arm_dir = output / f"arm_{idx:02d}"
+            cfg = EvalRunConfig(
+                model_backend=model,
+                model_id=model_id or ("mock-deterministic" if model == "mock" else "gpt-4o-mini"),
+                enable_thinking=thk,
+                think_end_token="</think>" if thk else None,
+                reasoning_effort=eff,
+                limits=RuntimeLimits(max_cost_usd=remaining_budget),
+            )
+            eff_filters = [] if flt == "none" else [flt]
+            manifest = run_evaluation(
+                task,
+                config=cfg,
+                output_dir=arm_dir,
+                base_url=base_url,
+                filter_names=eff_filters or None,
+                num_fewshot_override=fs,
+            )
+            remaining_budget = max(0.0, remaining_budget - float(manifest.total_cost_usd))
+            samples_path = arm_dir / "samples.jsonl"
+            scored = [
+                ScoredSample.model_validate_json(line)
+                for line in samples_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            arms.append(
+                AblationArmInput(
+                    receipt_id=arm_dir.name,
+                    manifest=ReceiptManifest.model_validate(
+                        json.loads((arm_dir / "manifest.json").read_text(encoding="utf-8"))
+                    ),
+                    samples=scored,
+                )
+            )
+
+        if not arms:
+            raise typer.Exit(code=1)
+        res = compute_harness_ablation(arms, metric=metric)
+        console.print(
+            f"[bold cyan]Ablation Summary[/bold cyan] "
+            f"(metric={res.metric}, model_locked={res.model_locked}, "
+            f"varying={', '.join(res.varying_factors) or 'none'})"
+        )
+        for row in res.rows:
+            delta_s = (
+                f"{row.delta_vs_baseline:+.4f}"
+                if row.delta_vs_baseline is not None
+                else "base"
+            )
+            p_s = f"{row.p_adj_bh:.4f}" if row.p_adj_bh is not None else "--"
+            console.print(
+                f"  {row.receipt_id}: score={row.score * 100:.2f}% "
+                f"delta={delta_s} p_adj={p_s} cost=${row.total_cost_usd:.4f} "
+                f"factors={row.varying_values}"
+            )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        console.print(f"[bold red]ERROR:[/bold red] {escape(redact_secrets(str(exc)))}")
+        raise typer.Exit(code=1) from None
+
+
+@app.command("gate")
+def cmd_gate(
+    candidate: Annotated[
+        Path, typer.Option("--candidate", help="Candidate Portable Eval Receipt dir.")
+    ],
+    baseline: Annotated[
+        Path | None,
+        typer.Option("--baseline", help="Optional baseline receipt dir for delta check."),
+    ] = None,
+    metric: Annotated[
+        str | None, typer.Option("--metric", help="Metric to gate (defaults to candidate primary).")
+    ] = None,
+    min_score: Annotated[
+        float | None, typer.Option("--min-score", help="Minimum absolute score floor.")
+    ] = None,
+    max_regression: Annotated[
+        float, typer.Option("--max-regression", help="Maximum allowed drop below baseline.")
+    ] = 0.02,
+    alpha: Annotated[float, typer.Option("--alpha", help="Significance alpha threshold.")] = 0.05,
+    require_stat_sig: Annotated[
+        bool,
+        typer.Option(
+            "--require-stat-sig/--no-require-stat-sig",
+            help="Require statistical significance outside noise floor before failing regression.",
+        ),
+    ] = True,
+    cluster_by: Annotated[
+        str, typer.Option("--cluster-by", help="Cluster field: auto, none, or metadata key.")
+    ] = "auto",
+    max_critical_harm: Annotated[
+        int, typer.Option("--max-critical-harm", help="Maximum allowed critical harm failures.")
+    ] = 0,
+    max_cost_usd: Annotated[
+        float | None, typer.Option("--max-cost-usd", help="Maximum allowed total USD spend.")
+    ] = None,
+    max_p95_latency_ms: Annotated[
+        float | None, typer.Option("--max-p95-latency-ms", help="Maximum allowed p95 latency (ms).")
+    ] = None,
+    allow_unreportable: Annotated[
+        bool,
+        typer.Option("--allow-unreportable", help="Allow selection-biased metric-mode reruns."),
+    ] = False,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Emit JSON report to stdout.")
+    ] = False,
+    junit_xml: Annotated[
+        Path | None, typer.Option("--junit-xml", help="Write JUnit XML report to path.")
+    ] = None,
+) -> None:
+    """Evaluate cryptographic, safety, reportability, cost, and regression CI gates."""
+    import json
+
+    from eval_studio.core.gate import GatePolicy, evaluate_gate, render_gate_junit_xml
+
+    policy = GatePolicy(
+        metric=metric,
+        min_score=min_score,
+        max_regression=max_regression,
+        alpha=alpha,
+        require_stat_sig=require_stat_sig,
+        cluster_by=cluster_by,
+        max_critical_harm=max_critical_harm,
+        max_cost_usd=max_cost_usd,
+        max_p95_latency_ms=max_p95_latency_ms,
+        allow_unreportable=allow_unreportable,
+    )
+    report = evaluate_gate(candidate, baseline_dir=baseline, policy=policy)
+    if junit_xml is not None:
+        junit_xml.parent.mkdir(parents=True, exist_ok=True)
+        junit_xml.write_text(render_gate_junit_xml(report), encoding="utf-8")
+
+    if json_output:
+        payload = {
+            "passed": report.passed,
+            "exit_code": report.exit_code,
+            "candidate_id": report.candidate_id,
+            "baseline_id": report.baseline_id,
+            "metric": report.metric,
+            "summary": report.summary,
+            "checks": [
+                {
+                    "name": c.name,
+                    "passed": c.passed,
+                    "severity": c.severity,
+                    "message": redact_secrets(c.message),
+                    "details": c.details,
+                }
+                for c in report.checks
+            ],
+        }
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        status_tag = (
+            "[bold green]GATE PASSED[/bold green]"
+            if report.passed
+            else "[bold red]GATE FAILED[/bold red]"
+        )
+        console.print(f"{status_tag} (candidate={report.candidate_id}, metric={report.metric})")
+        for c in report.checks:
+            mark = "[green]PASS[/green]" if c.passed else "[red]FAIL[/red]"
+            console.print(f"  [{mark}] {c.name}: {escape(redact_secrets(c.message))}")
+
+    raise typer.Exit(code=report.exit_code)
 
 
 def main() -> None:

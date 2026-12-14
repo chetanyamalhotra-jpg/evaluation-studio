@@ -22,11 +22,15 @@ from eval_studio.paper.compiler import (
     write_compiled_pack,
 )
 from eval_studio.paper.extract import PaperExtractor, read_paper_text
+from eval_studio.paper.fetch import fetch_paper_by_id
+from eval_studio.paper.ingest import ingest_paper
 from eval_studio.paper.schema import CompiledPaperSuite, ExtractedItem, VerificationStatus
 from eval_studio.paper.verify import AnswerabilityVerifier
 from eval_studio.web.schemas import (
     ByopCompileRequest,
     ByopCompileResponse,
+    ByopFetchRequest,
+    ByopFetchResponse,
     ByopLockRequest,
     ByopLockResponse,
     ByopPapersResponse,
@@ -34,6 +38,7 @@ from eval_studio.web.schemas import (
     ByopUploadResponse,
     CompiledPaperSummary,
     PaperSampleSummary,
+    PaperTableSchema,
 )
 from eval_studio.web.server import (
     AppState,
@@ -233,6 +238,56 @@ async def upload_paper(
     )
 
 
+@router.post("/fetch", response_model=ByopFetchResponse)
+def fetch_paper_endpoint(
+    payload: ByopFetchRequest,
+    state: StateDep,
+) -> ByopFetchResponse:
+    """Safely fetch a paper by arxiv:, pmid:, or pmcid: identifier into uploads/."""
+    try:
+        fetched = fetch_paper_by_id(payload.identifier)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=redact_secrets(f"Failed to fetch remote paper: {exc}"),
+        ) from exc
+
+    uploads_dir = state.config.uploads_dir
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", fetched.paper_id).strip("_") or "fetched_paper"
+    dest = (uploads_dir / f"{safe_stem}.md").resolve()
+    if not dest.is_relative_to(uploads_dir.resolve()):
+        raise HTTPException(status_code=400, detail="Invalid paper identifier path.")
+    dest.write_text(fetched.markdown, encoding="utf-8")
+
+    return ByopFetchResponse(
+        paper_id=fetched.paper_id,
+        source=fetched.source,
+        title=fetched.title,
+        authors=fetched.authors,
+        year=fetched.year,
+        venue=fetched.venue,
+        doi=fetched.doi,
+        saved_path=_format_rel_path(dest, state),
+        tables=[
+            PaperTableSchema(
+                table_id=t.table_id,
+                caption=t.caption,
+                headers=t.headers,
+                rows=t.rows,
+                page=t.page,
+                markdown=t.markdown,
+            )
+            for t in fetched.tables
+        ],
+        full_text_available=fetched.full_text_available,
+        abstract_only=fetched.abstract_only,
+        warnings=fetched.warnings,
+    )
+
+
 def _build_byop_gateways(
     req: ByopCompileRequest,
 ) -> tuple[InferenceGateway | None, InferenceGateway | None, str, str]:
@@ -275,8 +330,9 @@ def compile_paper_endpoint(
     """Run Stage 1 grounded extraction and Stage 2 answerability verification gate."""
     paper_path = _resolve_paper_path(payload.paper_path, state)
     try:
-        source_text = read_paper_text(paper_path)
-    except ImportError as exc:
+        parsed_doc = ingest_paper(paper_path)
+        source_text = parsed_doc.text
+    except (ImportError, RuntimeError) as exc:
         raise HTTPException(
             status_code=422,
             detail=redact_secrets(f"{exc} (requires evaluation-studio[pdf])"),
@@ -291,7 +347,10 @@ def compile_paper_endpoint(
 
     try:
         extractor = PaperExtractor(extractor_model=extractor_model, gateway=extractor_gw)
-        candidates = extractor.extract_from_path(paper_path)
+        candidates = extractor.extract_from_path(
+            paper_path,
+            extraction_mode=payload.extraction_mode,
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=502 if payload.mode == "http-byok" else 422,
@@ -301,18 +360,38 @@ def compile_paper_endpoint(
     verifier = AnswerabilityVerifier(verifier_model=verifier_model, gateway=verifier_gw)
     approved_items: list[dict[str, Any]] = []
     rejected_items: list[ByopRejectedItem] = []
+    category_counts: dict[str, int] = {}
 
     for item in candidates:
-        outcome = verifier.verify_item(item, source_text=source_text)
+        outcome = verifier.verify_item(
+            item,
+            source_text=source_text,
+            tables=parsed_doc.tables,
+            extraction_mode=payload.extraction_mode,
+        )
         item_dict = item.model_dump(mode="json")
         if outcome.status == VerificationStatus.APPROVED:
             item_dict["verification_status"] = VerificationStatus.APPROVED.value
             item_dict["verification_notes"] = ""
             approved_items.append(item_dict)
+            cat = str(item.category or "claim")
+            category_counts[cat] = category_counts.get(cat, 0) + 1
         else:
             item_dict["verification_status"] = VerificationStatus.REJECTED.value
             item_dict["verification_notes"] = "; ".join(outcome.reasons)
             rejected_items.append(ByopRejectedItem(item=item_dict, reasons=outcome.reasons))
+
+    tables_schema = [
+        PaperTableSchema(
+            table_id=t.table_id,
+            caption=t.caption,
+            headers=t.headers,
+            rows=t.rows,
+            page=t.page,
+            markdown=t.markdown,
+        )
+        for t in parsed_doc.tables
+    ]
 
     return ByopCompileResponse(
         source_path=_format_rel_path(paper_path, state),
@@ -320,6 +399,11 @@ def compile_paper_endpoint(
         suite_name=payload.suite_name,
         extractor_model=extractor_model,
         verifier_model=verifier_model,
+        extraction_mode=payload.extraction_mode,
+        tables_count=len(tables_schema),
+        tables=tables_schema,
+        category_counts=category_counts,
+        cluster_id=paper_path.stem,
         approved_items=approved_items,
         rejected_items=rejected_items,
     )
