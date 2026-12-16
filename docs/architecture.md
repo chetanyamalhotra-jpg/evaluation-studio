@@ -1,6 +1,6 @@
 # Architecture Overview
 
-See [docs/eval-harness-research.md](eval-harness-research.md) for the empirical evidence base and methodological invariants motivating this design.
+See [docs/references.md](references.md) for the empirical evidence base and methodological invariants motivating this design.
 
 ## N+M Four-Stage Pipeline
 1. **Stage 1 (`eval_studio.core.schema.Sample`, `TaskSpec`)**: Normalized dataset records (including multimodal `ChatMessages` via `doc_to_messages`) and declarative YAML specs loaded via `eval_studio.tasks`.
