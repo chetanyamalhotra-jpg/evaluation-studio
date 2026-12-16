@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use Evaluation Studio in your research, please cite it using this metadata."
+title: "Evaluation Studio: Local-First Evaluation Harness with BYOK, BYOT, BYOP, and Portable Eval Receipts"
+type: software
+authors:
+  - family-names: Malhotra
+    given-names: Chetanya
+repository-code: "https://github.com/chetanyamalhotra-jpg/evaluation-studio"
+url: "https://medbenchaudit.org"
+license: MIT
+version: "0.4.0"

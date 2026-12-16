@@ -10,11 +10,11 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
-  { name = "Evaluation Studio Contributors" },
+  { name = "Chetanya Malhotra" },
 ]
 keywords = ["llm", "evaluation", "benchmark", "medical-ai", "reproducibility", "byok", "eval-receipts"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
   "Intended Audience :: Science/Research",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
@@ -37,6 +37,11 @@ dependencies = [
   "numpy>=1.26",
   "scipy>=1.13",
 ]
+
+[project.urls]
+Homepage = "https://medbenchaudit.org"
+Repository = "https://github.com/chetanyamalhotra-jpg/evaluation-studio"
+Issues = "https://github.com/chetanyamalhotra-jpg/evaluation-studio/issues"
 
 [project.optional-dependencies]
 api = [

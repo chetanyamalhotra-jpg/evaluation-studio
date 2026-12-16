@@ -2,7 +2,7 @@
 
 This repository implements **Evaluation Studio** (`eval-studio`), an open-source, local-first evaluation harness built around **BYOK** (Bring Your Own Key), **BYOT** (Bring Your Own Test), **BYOP** (Bring Your Own Paper), and **Portable Eval Receipts**.
 
-All contributors and coding agents MUST uphold the following non-negotiable architectural and methodological invariants distilled from [docs/eval-harness-research.md](docs/eval-harness-research.md).
+All contributors and coding agents MUST uphold the following non-negotiable architectural and methodological invariants distilled from [docs/references.md](docs/references.md).
 
 ## 1. Slim Core & Lazy Plugin Architecture
 - **Zero heavy ML dependencies in base install:** `pyproject.toml` core dependencies MUST NOT include `torch`, `transformers`, `accelerate`, `vllm`, `sglang`, `docker`, or PDF parsers. All heavy backends and parsers live behind optional extras (`[api]`, `[hf]`, `[vllm]`, `[pdf]`, `[sandbox]`).
