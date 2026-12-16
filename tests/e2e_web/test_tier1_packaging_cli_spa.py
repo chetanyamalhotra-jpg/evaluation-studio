@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -77,9 +78,13 @@ def test_t1_pkg_01_pyproject_web_extra_and_slim_core(repo_root: Path) -> None:
 
 def test_t1_pkg_02_eval_studio_ui_help_lists_expected_flags(cli_runner: CliRunner) -> None:
     """T1-PKG-02: `eval-studio ui --help` documents --host, --port, --open/--no-open, --reload."""
-    result = cli_runner.invoke(app, ["ui", "--help"])
+    result = cli_runner.invoke(
+        app,
+        ["ui", "--help"],
+        env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "120"},
+    )
     assert result.exit_code == 0, result.output
-    out = result.output
+    out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", result.output)
     assert "--host" in out
     assert "127.0.0.1" in out
     assert "--port" in out

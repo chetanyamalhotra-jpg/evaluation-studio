@@ -23,7 +23,7 @@ export function LoopNavBar() {
   const nextRoute = resolveNextStageRoute(pathname);
 
   const linkClass =
-    "telemetry-transition inline-flex h-8 shrink-0 items-center rounded-full px-2.5 text-[13px] font-medium whitespace-nowrap";
+    "telemetry-transition inline-flex h-8 shrink-0 items-center rounded-md px-2.5 text-[13px] font-medium whitespace-nowrap";
 
   return (
     <nav
@@ -55,7 +55,7 @@ export function LoopNavBar() {
       </NavLink>
 
       <div
-        className="flex shrink-0 items-center gap-0.5 rounded-full border px-1 py-0.5"
+        className="flex shrink-0 items-center gap-0.5 rounded-md border px-1 py-0.5"
         style={{
           backgroundColor: "var(--bg-elevated)",
           borderColor: "var(--border-subtle)",
@@ -196,7 +196,7 @@ export function LoopNavBar() {
           onFocus={() => preloadRoute(nextRoute)}
           aria-label="Advance to next stage in evaluation loop"
           title={`Next loop stage (${CYCLE_ORDER.includes(nextRoute as (typeof CYCLE_ORDER)[number]) ? nextRoute : "/settings"})`}
-          className="telemetry-transition ml-0.5 flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border hover:opacity-90"
+          className="telemetry-transition ml-0.5 flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border hover:opacity-90"
           style={{
             borderColor: "var(--border-subtle)",
             backgroundColor: "var(--bg-surface)",

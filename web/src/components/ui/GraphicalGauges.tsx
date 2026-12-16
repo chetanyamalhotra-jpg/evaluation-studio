@@ -252,7 +252,7 @@ export function VisualMetricBar({
       <div
         role="img"
         aria-label={`${label}: ${summary || "empty"}`}
-        className="flex w-full overflow-hidden rounded-full"
+        className="flex w-full overflow-hidden rounded-sm"
         style={{ height, backgroundColor: "var(--bg-elevated)" }}
       >
         {total > 0 &&
@@ -281,7 +281,7 @@ export function VisualMetricBar({
               style={{ color: "var(--text-secondary)" }}
             >
               <span
-                className="h-2 w-2 rounded-full"
+                className="h-2 w-2 rounded-sm"
                 style={{ backgroundColor: SEG_COLOR[seg.tone] }}
                 aria-hidden="true"
               />

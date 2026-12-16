@@ -94,14 +94,19 @@ function MiniStatusRing({
 
   return (
     <span className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center">
-      {pulse && (
-        <span
-          className="live-pulse-ring absolute inset-0 rounded-full border"
-          style={{ borderColor: stroke }}
-          aria-hidden="true"
-        />
-      )}
       <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+        {pulse && (
+          <circle
+            cx="14"
+            cy="14"
+            r={r + 2}
+            fill="none"
+            stroke={stroke}
+            strokeWidth="1.2"
+            className="live-pulse-ring"
+            style={{ transformOrigin: "14px 14px" }}
+          />
+        )}
         <circle
           cx="14"
           cy="14"
@@ -335,7 +340,7 @@ export function InteractiveEvalLoop({ metrics, onNavigate }: InteractiveEvalLoop
 
         {/* Failure Slice Regression Loop Callout Pill */}
         <div
-          className="pointer-events-none absolute top-[41%] right-[18%] z-10 flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[13px] font-medium"
+          className="pointer-events-none absolute top-[41%] right-[18%] z-10 flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[13px] font-medium"
           style={{
             backgroundColor: "var(--bg-elevated)",
             borderColor: "var(--accent-emerald)",
@@ -388,7 +393,7 @@ export function InteractiveEvalLoop({ metrics, onNavigate }: InteractiveEvalLoop
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span
-                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[13px]"
+                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[13px]"
                         style={{ backgroundColor: toneSoft, color: toneColor }}
                         aria-hidden="true"
                       >

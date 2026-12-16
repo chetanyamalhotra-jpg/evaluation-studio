@@ -335,12 +335,12 @@ export function WorkspaceHomePage() {
                       </p>
                       {grp.best_score != null && (
                         <div
-                          className="mt-1.5 h-1.5 w-44 overflow-hidden rounded-full"
+                          className="mt-1.5 h-1.5 w-44 overflow-hidden rounded-sm"
                           style={{ backgroundColor: "var(--bg-elevated)" }}
                           aria-hidden="true"
                         >
                           <div
-                            className="h-full rounded-full"
+                            className="h-full rounded-sm"
                             style={{
                               width: `${scorePct}%`,
                               backgroundColor: grp.has_safety_failure

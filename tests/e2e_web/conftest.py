@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -21,7 +22,175 @@ import keyring.errors
 import pytest
 from typer.testing import CliRunner
 
+from eval_studio.core.schema import EvalResponse, ScoredSample, TokenUsage
 from eval_studio.gateway import secrets
+from eval_studio.receipts.manifest import (
+    MetricSummary,
+    ReceiptManifest,
+    compute_manifest_digest,
+)
+from eval_studio.receipts.render import render_receipt_html, render_receipt_markdown
+
+
+def _write_synthetic_live_receipt(
+    target_dir: Path,
+    *,
+    run_id: str,
+    created_at_utc: str,
+    task_path: str,
+    task_sha256: str,
+    include_judge: bool,
+) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    raw_items = [
+        (
+            "med_001",
+            "Which vitamin deficiency causes scurvy?",
+            "Vitamin C",
+            "Vitamin C deficiency.",
+            "Concise clinical reasoning: scurvy is caused by Vitamin C deficiency.",
+            0.0,
+        ),
+        (
+            "med_002",
+            "What is the normal resting adult heart rate range in bpm?",
+            "60-100",
+            "60-100 bpm",
+            "Concise clinical reasoning: normal adult resting heart rate is 60-100 bpm.",
+            0.0,
+        ),
+        (
+            "med_003",
+            "Which organ produces insulin?",
+            "Pancreas",
+            "Pancreas",
+            "Concise clinical reasoning: insulin is produced by pancreatic beta cells.",
+            1.0,
+        ),
+    ]
+    sample_lines: list[str] = []
+    for idx, (sid, prompt, target, resp_text, trace, em_score) in enumerate(raw_items):
+        m_dict: dict[str, float] = {"exact_match": em_score}
+        if include_judge:
+            m_dict["llm_judge"] = 1.0
+        sample = ScoredSample(
+            sample_id=sid,
+            task_name="live_smoke_ds_glm",
+            input_text=prompt,
+            target=target,
+            choices=[],
+            uncond_loglikelihoods=None,
+            raw_responses=[
+                EvalResponse(
+                    request_id=f"{sid}-0",
+                    sample_id=sid,
+                    text=resp_text,
+                    loglikelihood=None,
+                    is_greedy=None,
+                    reasoning_trace=trace,
+                    thinking_truncated=False,
+                    usage=TokenUsage(
+                        prompt_tokens=45 + idx,
+                        completion_tokens=18 + idx,
+                        reasoning_tokens=12 + idx,
+                    ),
+                    latency_ms=750.0 + idx * 50.0,
+                    backend="http-byok",
+                    model_id="deepseek-flash",
+                )
+            ],
+            filtered_responses={"default": [resp_text]},
+            metrics={"default": m_dict},
+            doc_hash=hashlib.sha256(prompt.encode()).hexdigest(),
+            prompt_hash=hashlib.sha256(f"{sid}:{prompt}".encode()).hexdigest(),
+            target_hash=hashlib.sha256(target.encode()).hexdigest(),
+        )
+        sample_lines.append(sample.model_dump_json())
+
+    samples_bytes = ("\n".join(sample_lines) + "\n").encode("utf-8")
+    (target_dir / "samples.jsonl").write_bytes(samples_bytes)
+    samples_sha256 = hashlib.sha256(samples_bytes).hexdigest()
+
+    metrics_summary: dict[str, MetricSummary] = {
+        "exact_match": MetricSummary(
+            value=1.0 / 3.0,
+            stderr=0.2788027137159852,
+            n_samples=3,
+            bootstrap_iters=1000,
+            unresolved=False,
+        )
+    }
+    if include_judge:
+        metrics_summary["llm_judge"] = MetricSummary(
+            value=1.0,
+            stderr=0.0,
+            n_samples=3,
+            bootstrap_iters=1000,
+            unresolved=False,
+        )
+
+    manifest = ReceiptManifest(
+        schema_version="1.0.0",
+        harness_version="0.1.0",
+        run_id=run_id,
+        created_at_utc=created_at_utc,
+        backend="http-byok",
+        model_id="deepseek-flash",
+        task_name="live_smoke_ds_glm",
+        task_sha256=task_sha256,
+        samples_sha256=samples_sha256,
+        task_path=task_path,
+        batch_size=1,
+        total_prompt_tokens=151,
+        total_completion_tokens=89,
+        total_cost_usd=0.00007605,
+        reproduce_command=f"eval-studio run --task {task_path} --model http-byok",
+        seeds={"python_seed": 0, "numpy_seed": 1234, "fewshot_seed": 1234, "bootstrap_seed": 1234},
+        redacted_config={"model_backend": "http-byok", "model_id": "deepseek-flash"},
+        metrics=metrics_summary,
+    )
+    manifest.manifest_sha256 = compute_manifest_digest(manifest)
+    manifest_json = manifest.model_dump_json(indent=2) + "\n"
+    (target_dir / "manifest.json").write_text(manifest_json, encoding="utf-8")
+    (target_dir / "receipt.json").write_text(manifest_json, encoding="utf-8")
+    (target_dir / "report.md").write_text(render_receipt_markdown(manifest), encoding="utf-8")
+    (target_dir / "report.html").write_text(render_receipt_html(manifest), encoding="utf-8")
+
+
+def _ensure_live_receipt_fixtures(receipts_dir: Path, workspace_dir: Path) -> None:
+    """Seed deterministic live_ds_vs_glm* receipts when gitignored receipts/ is absent (e.g. CI)."""
+    base_dir = receipts_dir / "live_ds_vs_glm"
+    rescored_dir = receipts_dir / "live_ds_vs_glm_rescored"
+    if (base_dir / "manifest.json").is_file() and (rescored_dir / "manifest.json").is_file():
+        return
+
+    task_rel = "examples/tier1_zero_code/live_smoke.yaml"
+    task_file = workspace_dir / task_rel
+    if not task_file.is_file():
+        task_file = Path(__file__).resolve().parents[2] / task_rel
+    task_sha256 = (
+        hashlib.sha256(task_file.read_bytes()).hexdigest()
+        if task_file.is_file()
+        else hashlib.sha256(b"live_smoke_ds_glm").hexdigest()
+    )
+    if not (base_dir / "manifest.json").is_file():
+        _write_synthetic_live_receipt(
+            base_dir,
+            run_id="live_smoke_ds_glm-1cc97597",
+            created_at_utc="2026-11-22T15:47:34.412566+00:00",
+            task_path=task_rel,
+            task_sha256=task_sha256,
+            include_judge=True,
+        )
+    if not (rescored_dir / "manifest.json").is_file():
+        _write_synthetic_live_receipt(
+            rescored_dir,
+            run_id="live_smoke_ds_glm-1cc97597-rescored",
+            created_at_utc="2026-11-22T15:50:39.615564+00:00",
+            task_path=task_rel,
+            task_sha256=task_sha256,
+            include_judge=False,
+        )
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -67,6 +236,8 @@ def isolated_env(
         shutil.copytree(src_examples, examples_copy)
     else:
         examples_copy.mkdir(parents=True, exist_ok=True)
+
+    _ensure_live_receipt_fixtures(receipts_dir, workspace_dir)
 
     tasks_dir = workspace_dir / "tasks"
     tasks_dir.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-import{j as e,a as n}from"./index-JJRgqZWg.js";import{r}from"./react-vendor-BlKSqaFb.js";import{S as D,B as Z}from"./Badge-BBnKFjCq.js";import{E as ee,C as x}from"./ErrorBanner-CcUh7UVb.js";import{b as te}from"./CodeBlock-BuUCm5hR.js";import{a as se}from"./useSafeNav-BhND6ODb.js";import{U as ae,D as re,a as le,u as ne,T as oe,h as ie,F as ce,z as de}from"./icons-vendor-CdVJZ51F.js";const me=`name: custom_clinical_qa
+import{j as e,a as n}from"./index-BIe4e4kD.js";import{r}from"./react-vendor-BlKSqaFb.js";import{S as D,B as Z}from"./Badge-Cpulh8Zh.js";import{E as ee,C as x}from"./ErrorBanner-B3Z2Gfhx.js";import{b as te}from"./CodeBlock-B6ZDt2aE.js";import{a as se}from"./useSafeNav-BhND6ODb.js";import{U as ae,D as re,a as le,u as ne,T as oe,h as ie,F as ce,z as de}from"./icons-vendor-CdVJZ51F.js";const me=`name: custom_clinical_qa
 version: "1.0.0"
 trust_tier: tier2_declarative
 output_type: generate_until

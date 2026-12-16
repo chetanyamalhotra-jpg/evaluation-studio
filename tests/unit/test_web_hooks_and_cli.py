@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import types
@@ -621,10 +622,15 @@ def test_runner_on_progress_cache_hit_and_subtasks(
 
 
 def test_cli_ui_help_and_lazy_import_overhead() -> None:
-    res_ui = runner.invoke(app, ["ui", "--help"])
+    res_ui = runner.invoke(
+        app,
+        ["ui", "--help"],
+        env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "120"},
+    )
     assert res_ui.exit_code == 0
+    clean_out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res_ui.stdout)
     for flag in ("--host", "--port", "--open", "--no-open", "--reload"):
-        assert flag in res_ui.stdout
+        assert flag in clean_out
 
     probe = (
         "import sys; "
