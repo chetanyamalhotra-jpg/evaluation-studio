@@ -7,6 +7,7 @@ import atexit
 import hashlib
 import shutil
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import uvicorn
@@ -81,7 +82,7 @@ def _seed_receipt(
     mean_em = sum(s.metrics["default"]["exact_match"] for s in samples) / len(samples)
     manifest = ReceiptManifest(
         run_id=run_id,
-        created_at_utc="2026-12-14T12:00:00+00:00",
+        created_at_utc=datetime.now(timezone.utc).isoformat(),
         backend="mock",
         model_id=model_id,
         task_name="clinical_e2e",

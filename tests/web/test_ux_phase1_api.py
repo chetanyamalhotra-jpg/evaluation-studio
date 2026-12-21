@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -59,7 +60,7 @@ def _seed_receipt(
     redacted_cfg = {"ablation_group_id": ablation_group_id} if ablation_group_id else {}
     manifest = ReceiptManifest(
         run_id=run_id,
-        created_at_utc="2026-12-14T10:00:00+00:00",
+        created_at_utc=datetime.now(timezone.utc).isoformat(),
         backend="mock",
         model_id=model_id,
         task_name=task_name,

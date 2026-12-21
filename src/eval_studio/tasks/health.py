@@ -221,6 +221,12 @@ def analyze_samples_health(samples: Sequence[Sample]) -> TaskHealthReport:
         warnings.append(f"{empty_prompt} sample(s) have empty prompt text.")
     if ctx_warning:
         warnings.append(f"P95 prompt length ({p95_tok} est. tokens) exceeds 3000 tokens.")
+    elif len_stats.max_tokens > 3000:
+        outlier_count = sum(1 for tok in token_lengths if tok > 3000)
+        warnings.append(
+            f"{outlier_count} outlier prompt(s) exceed 3000 est. tokens "
+            f"(max {len_stats.max_tokens} est. tokens), though P95 is {p95_tok}."
+        )
     if choice_imbalance:
         warnings.append("MCQA choice distribution exceeds 45% on a single option.")
     if unit_bearing_refs > 0:

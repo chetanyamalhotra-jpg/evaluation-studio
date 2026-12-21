@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evaluation-studio"
-version = "0.4.0"
+version = "0.4.1"
 description = "Open-source, local-first evaluation studio built around BYOK, BYOT, BYOP, and Portable Eval Receipts."
 readme = "README.md"
 requires-python = ">=3.10"

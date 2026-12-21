@@ -443,6 +443,7 @@ class TriageStore:
         metrics_dict = getattr(manifest, "metrics", {}) or {}
         prim_metric = next(iter(metrics_dict.keys()), "exact_match")
         split_count = 0
+        graded_splits = 0
         judge_labels: list[int] = []
         human_labels: list[int] = []
         human_crit = 0
@@ -451,7 +452,10 @@ class TriageStore:
 
         for sample in samples:
             meta = getattr(sample, "metadata", {}) or {}
-            if bool(meta.get("needs_human_review")) or bool(meta.get("judge_disagreement")):
+            is_split = bool(meta.get("needs_human_review")) or bool(
+                meta.get("judge_disagreement")
+            )
+            if is_split:
                 split_count += 1
             scores = flatten_sample_scores(sample)
             auto_score = scores.get("llm_judge", scores.get(prim_metric))
@@ -465,6 +469,8 @@ class TriageStore:
                 if rev.human_verdict == "critical_harm":
                     human_crit += 1
                 if auto_score is not None:
+                    if is_split:
+                        graded_splits += 1
                     judge_labels.append(1 if float(auto_score) >= 0.5 else 0)
                     human_labels.append(1 if rev.human_verdict == "pass" else 0)
 
@@ -489,6 +495,21 @@ class TriageStore:
         rg_ci_hi: float | None = None
         if rep.rogan_gladen_ci is not None:
             rg_ci_lo, rg_ci_hi = rep.rogan_gladen_ci
+
+        warnings = list(rep.warnings)
+        n_graded_cal = len(judge_labels)
+        if n_graded_cal >= 5 and len(samples) > 0:
+            graded_split_rate = graded_splits / n_graded_cal
+            receipt_split_rate = split_count / len(samples)
+            if graded_split_rate >= 0.50 and (graded_split_rate - receipt_split_rate) >= 0.15:
+                warnings.append(
+                    f"Targeted-split calibration bias: {graded_splits}/{n_graded_cal} graded "
+                    f"items are judge splits ({graded_split_rate:.0%} vs "
+                    f"{receipt_split_rate:.0%} overall); sensitivity, specificity, and "
+                    "Rogan-Gladen accuracy reflect targeted split difficulty rather than the "
+                    "full population. Grade a stratified_sample for unbiased estimates."
+                )
+
         return ReceiptCalibrationSummary(
             receipt_id=receipt_id,
             n_graded=len(rev_map),
@@ -510,5 +531,5 @@ class TriageStore:
             rogan_gladen_ci_low=rg_ci_lo,
             rogan_gladen_ci_high=rg_ci_hi,
             human_critical_harm_count=human_crit,
-            warnings=rep.warnings,
+            warnings=warnings,
         )

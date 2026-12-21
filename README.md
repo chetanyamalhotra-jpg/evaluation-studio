@@ -2,6 +2,32 @@
 
 An open-source, local-first evaluation harness and telemetry workbench built around **BYOK** (Bring Your Own Key), **BYOT** (Bring Your Own Test), **BYOP** (Bring Your Own Paper), and **Portable Eval Receipts**.
 
+## Visual Tour
+
+### Workspace Mission Control & Closed-Loop Evaluation
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/workspace-home-dark.png" />
+  <img alt="Evaluation Studio Workspace Mission Control featuring the Liquid Glass Squircle logo, Interactive Evaluation Loop, radial gauges, and auto-grouped run clusters" src="docs/screenshots/workspace-home-light.png" width="100%" />
+</picture>
+
+*Interactive 5-stage closed-loop workflow (`Connect -> Curate & Compile -> Run & Ablate -> Diagnose & Review -> Analyze & Ship`) with live radial gauges and auto-grouped run clusters.*
+
+### Master-Detail Diagnose & Clinician Calibration
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/diagnose-review-dark.png" />
+  <img alt="Master-Detail Diagnose and Clinician Review Mode with live Gwet AC1 and Rogan-Gladen calibration readout" src="docs/screenshots/diagnose-review-light.png" width="100%" />
+</picture>
+
+*Keyboard-first failure triage (`j`/`k`, `1`-`7`, `p`/`f`/`h`/`u`) with live `Gwet's AC1` and `Rogan-Gladen` clinician calibration.*
+
+### 4-Tab Compare Lab & Pareto Frontier
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/compare-lab-dark.png" />
+  <img alt="4-Tab Compare Lab showing sticky Liquid Glass controls, safety gate gauges, and Pareto frontier chart" src="docs/screenshots/compare-lab-light.png" width="100%" />
+</picture>
+
+*Side-by-side Pareto cost/latency frontiers, Model x Category subgroup heatmaps, prompt/rubric diffs, and CI regression gates.*
+
 ---
 
 ## Quick Start

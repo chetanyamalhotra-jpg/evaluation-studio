@@ -185,6 +185,18 @@ export function ClinicianReviewPanel({
           </div>
         </div>
       )}
+
+      {calibration && calibration.warnings.length > 0 && (
+        <ul
+          className="space-y-1 text-[13px]"
+          style={{ color: "var(--accent-amber)" }}
+          aria-label="Calibration warnings"
+        >
+          {calibration.warnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

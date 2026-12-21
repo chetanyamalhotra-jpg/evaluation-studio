@@ -14,7 +14,7 @@ from eval_studio.tasks.validator import validate_task_spec
 
 
 def test_version_and_entry_point_groups() -> None:
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.4.1"
     for group in ENTRY_POINT_GROUPS:
         reg = get_registry(group)
         assert isinstance(reg.list_names(), list)
