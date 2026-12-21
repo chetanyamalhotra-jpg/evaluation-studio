@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import ValidationError
 
@@ -353,25 +353,21 @@ async def adisp_group(
     if output_type == OutputType.LOGLIKELIHOOD:
         async_fn = getattr(gw, "aloglikelihood", None)
         if callable(async_fn):
-            res: list[EvalResponse] = await async_fn(reqs)
-            return res
+            return cast(list[EvalResponse], await async_fn(reqs))
         return await asyncio.to_thread(gw.loglikelihood, reqs)
     if output_type == OutputType.LOGLIKELIHOOD_ROLLING:
         async_fn = getattr(gw, "aloglikelihood_rolling", None)
         if callable(async_fn):
-            res = await async_fn(reqs)
-            return res
+            return cast(list[EvalResponse], await async_fn(reqs))
         return await asyncio.to_thread(gw.loglikelihood_rolling, reqs)
     if output_type == OutputType.CHAT:
         async_fn = getattr(gw, "achat", None)
         if callable(async_fn):
-            res = await async_fn(reqs)
-            return res
+            return cast(list[EvalResponse], await async_fn(reqs))
         return await asyncio.to_thread(gw.chat, reqs)
     async_fn = getattr(gw, "agenerate_until", None)
     if callable(async_fn):
-        res = await async_fn(reqs)
-        return res
+        return cast(list[EvalResponse], await async_fn(reqs))
     return await asyncio.to_thread(gw.generate_until, reqs)
 
 
